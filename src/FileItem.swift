@@ -1,0 +1,213 @@
+import Foundation
+import UniformTypeIdentifiers
+
+struct FileItem: Hashable {
+    let url: URL
+    let name: String
+    let isDirectory: Bool
+    let isPackage: Bool
+    let size: Int64
+    let modified: Date?
+    let created: Date?
+    let type: UTType?
+    let isRemote: Bool
+    /// 用户手动锁定（Finder 的「锁定」= 文件不可变标志），锁定的项目禁止删除/改名/移动。
+    let isLocked: Bool
+
+    var isBrowsableDirectory: Bool { isDirectory && !isPackage }
+
+    var isArchive: Bool {
+        FileItem.archiveExtensions.contains(url.pathExtension.lowercased())
+    }
+
+    static let archiveExtensions: Set<String> = ["zip", "tar", "tgz", "gz", "bz2", "xz", "7z", "rar", "zst"]
+
+    var isVideo: Bool {
+        if type?.conforms(to: .movie) == true { return true }
+        return FileItem.videoExtensions.contains(url.pathExtension.lowercased())
+    }
+
+    var isImage: Bool { type?.conforms(to: .image) == true }
+
+    var isPDF: Bool { type?.conforms(to: .pdf) == true }
+
+    var isText: Bool {
+        if type?.conforms(to: .text) == true { return true }
+        return FileItem.textExtensions.contains(url.pathExtension.lowercased())
+    }
+
+    var isAudio: Bool { type?.conforms(to: .audio) == true }
+
+    var kindDescription: String {
+        if isBrowsableDirectory { return "文件夹" }
+        if let localized = type?.localizedDescription, !localized.isEmpty { return localized }
+        let ext = url.pathExtension.uppercased()
+        return ext.isEmpty ? "文件" : "\(ext) 文件"
+    }
+
+    var sizeDescription: String {
+        if isBrowsableDirectory || isPackage { return "—" }
+        return ByteCountFormatter.string(fromByteCount: size, countStyle: .file)
+    }
+
+    var modifiedDescription: String {
+        guard let modified else { return "—" }
+        return FileItem.dateFormatter.string(from: modified)
+    }
+
+    var createdDescription: String {
+        guard let created else { return "—" }
+        return FileItem.dateFormatter.string(from: created)
+    }
+
+    static let dateFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.dateFormat = "yyyy-MM-dd HH:mm"
+        return formatter
+    }()
+
+    static let videoExtensions = ["mp4", "mov", "m4v", "avi", "mkv", "webm", "flv", "wmv", "mpg", "mpeg", "ts", "3gp"]
+    static let textExtensions = ["txt", "md", "markdown", "json", "xml", "yml", "yaml", "csv", "log",
+                                 "swift", "c", "h", "m", "mm", "cpp", "hpp", "py", "js", "ts", "jsx", "tsx",
+                                 "html", "htm", "css", "scss", "sh", "zsh", "bash", "conf", "ini", "toml", "plist"]
+
+    init(url: URL) {
+        self.url = url
+        self.name = url.lastPathComponent
+        let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isPackageKey, .fileSizeKey,
+                                                      .contentModificationDateKey, .creationDateKey,
+                                                      .contentTypeKey, .isUserImmutableKey])
+        self.isDirectory = values?.isDirectory ?? false
+        self.isPackage = values?.isPackage ?? false
+        self.size = Int64(values?.fileSize ?? 0)
+        self.modified = values?.contentModificationDate
+        self.created = values?.creationDate
+        self.type = values?.contentType
+        self.isRemote = false
+        self.isLocked = values?.isUserImmutable ?? false
+    }
+
+    init(remote entry: RemoteEntry) {
+        self.url = URL(fileURLWithPath: entry.path)
+        self.name = entry.name
+        self.isDirectory = entry.isDirectory
+        self.isPackage = false
+        self.size = entry.size
+        self.modified = entry.modified
+        self.created = nil
+        self.type = UTType(filenameExtension: (entry.name as NSString).pathExtension)
+        self.isRemote = true
+        self.isLocked = false
+    }
+}
+
+/// 锁定 = 给文件打上「用户不可变」标志（和 Finder 的「锁定」同一个东西），
+/// 锁上以后系统层面就拒绝删除/改名，应用层再补一层拦截和提示。
+enum FileLock {
+    static func isLocked(_ url: URL) -> Bool {
+        (try? url.resourceValues(forKeys: [.isUserImmutableKey]).isUserImmutable) ?? false
+    }
+
+    /// 返回 nil 表示成功，否则是失败原因。
+    @discardableResult
+    static func setLocked(_ locked: Bool, for url: URL) -> String? {
+        do {
+            var target = url
+            var values = URLResourceValues()
+            values.isUserImmutable = locked
+            try target.setResourceValues(values)
+            return nil
+        } catch {
+            return error.localizedDescription
+        }
+    }
+}
+
+enum FileSortKey: Int {
+    case name = 0
+    case date = 1
+    case size = 2
+    case created = 3
+}
+
+enum FileScanner {
+    /// 带错误回执的列目录：调用方要能区分「真的空」和「读不了（没权限）」。
+    static func listResult(directory: URL, showHidden: Bool, sort: FileSortKey,
+                           ascending: Bool, filter: String) -> (items: [FileItem], error: Error?) {
+        let keys: [URLResourceKey] = [.isDirectoryKey, .isPackageKey, .fileSizeKey,
+                                      .contentModificationDateKey, .creationDateKey, .contentTypeKey]
+        var options: FileManager.DirectoryEnumerationOptions = [.skipsSubdirectoryDescendants]
+        if !showHidden { options.insert(.skipsHiddenFiles) }
+        do {
+            let urls = try FileManager.default.contentsOfDirectory(at: directory,
+                                                                  includingPropertiesForKeys: keys,
+                                                                  options: options)
+            var items = urls.map(FileItem.init)
+            if !filter.isEmpty {
+                items = items.filter { $0.name.localizedCaseInsensitiveContains(filter) }
+            }
+            return (sortedItems(items, by: sort, ascending: ascending), nil)
+        } catch {
+            return ([], error)
+        }
+    }
+
+    static func list(directory: URL, showHidden: Bool, sort: FileSortKey,
+                     ascending: Bool, filter: String) -> [FileItem] {
+        listResult(directory: directory, showHidden: showHidden, sort: sort,
+                   ascending: ascending, filter: filter).items
+    }
+
+    static func listRecursive(directory: URL, showHidden: Bool, sort: FileSortKey,
+                              ascending: Bool, filter: String, limit: Int = 2500) -> [FileItem] {
+        guard !filter.isEmpty else { return [] }
+        let keys: [URLResourceKey] = [.isDirectoryKey, .isPackageKey, .fileSizeKey,
+                                      .contentModificationDateKey, .contentTypeKey]
+        var options: FileManager.DirectoryEnumerationOptions = [.skipsPackageDescendants]
+        if !showHidden { options.insert(.skipsHiddenFiles) }
+        guard let enumerator = FileManager.default.enumerator(at: directory,
+                                                              includingPropertiesForKeys: keys,
+                                                              options: options,
+                                                              errorHandler: { _, _ in true }) else { return [] }
+
+        var items: [FileItem] = []
+        for case let url as URL in enumerator {
+            let item = FileItem(url: url)
+            if item.name.localizedCaseInsensitiveContains(filter) {
+                items.append(item)
+                if items.count >= limit { break }
+            }
+        }
+        return sortedItems(items, by: sort, ascending: ascending)
+    }
+
+    private static func sortedItems(_ items: [FileItem], by sort: FileSortKey, ascending: Bool) -> [FileItem] {
+        let sorted = items.sorted { lhs, rhs in
+            if lhs.isBrowsableDirectory != rhs.isBrowsableDirectory {
+                return lhs.isBrowsableDirectory
+            }
+            let result: ComparisonResult
+            switch sort {
+            case .name:
+                result = lhs.name.localizedStandardCompare(rhs.name)
+            case .date:
+                let l = lhs.modified ?? .distantPast
+                let r = rhs.modified ?? .distantPast
+                if l == r { result = lhs.name.localizedStandardCompare(rhs.name) }
+                else { result = l < r ? .orderedAscending : .orderedDescending }
+            case .size:
+                if lhs.size == rhs.size { result = lhs.name.localizedStandardCompare(rhs.name) }
+                else { result = lhs.size < rhs.size ? .orderedAscending : .orderedDescending }
+            case .created:
+                let l = lhs.created ?? .distantPast
+                let r = rhs.created ?? .distantPast
+                if l == r { result = lhs.name.localizedStandardCompare(rhs.name) }
+                else { result = l < r ? .orderedAscending : .orderedDescending }
+            }
+            return ascending ? result == .orderedAscending : result == .orderedDescending
+        }
+        // 置顶项永远排在前面，组内仍按用户选的排序规则。
+        return FGMarks.pinnedFirst(sorted) { $0.url }
+    }
+}
