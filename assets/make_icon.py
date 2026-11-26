@@ -26,9 +26,11 @@ def vertical_gradient(size, top, bottom):
     return grad.resize((size, size))
 
 
-def squircle_mask(size, radius):
+def squircle_mask(size, radius, box=None):
+    """Apple 标准网格：1024 画布、824 板面（左右各留 100）、圆角约为板面的 22.5%。"""
     mask = Image.new("L", (size * 2, size * 2), 0)
-    ImageDraw.Draw(mask).rounded_rectangle([0, 0, size * 2 - 1, size * 2 - 1], radius=radius * 2, fill=255)
+    b = [0, 0, size * 2 - 1, size * 2 - 1] if box is None else [box[0] * 2, box[1] * 2, box[2] * 2, box[3] * 2]
+    ImageDraw.Draw(mask).rounded_rectangle(b, radius=radius * 2, fill=255)
     return mask.resize((size, size), Image.LANCZOS)
 
 
@@ -46,20 +48,24 @@ def radial_glow(size, center, radius, color):
 
 def main():
     canvas = Image.new("RGBA", (W, W), (0, 0, 0, 0))
-    box = [92 * S, 92 * S, 932 * S, 932 * S]
-    radius = 206 * S
+    box = [100 * S, 100 * S, 924 * S, 924 * S]
+    radius = 185 * S
 
     # 底部投影
     shadow = Image.new("RGBA", (W, W), (0, 0, 0, 0))
     sd = ImageDraw.Draw(shadow)
     sd.rounded_rectangle([box[0] + 6 * S, box[1] + 16 * S, box[2] + 6 * S, box[3] + 18 * S],
                          radius=radius, fill=(0, 0, 0, 150))
-    canvas = Image.alpha_composite(canvas, shadow.filter(ImageFilter.GaussianBlur(26 * S)))
+    # 投影只留在板面内：Apple 网格里 824 之外应保持透明，否则启动台里会显得比别的图标大
+    shadow = shadow.filter(ImageFilter.GaussianBlur(26 * S))
+    smask = squircle_mask(W, radius, box)
+    shadow.putalpha(Image.composite(shadow.split()[-1], Image.new("L", (W, W), 0), smask))
+    canvas = Image.alpha_composite(canvas, shadow)
 
     # 玻璃底
     glass = vertical_gradient(W, rgba("#202838")[:3], rgba("#07090F")[:3])
     glass = Image.alpha_composite(glass, radial_glow(W, (430 * S, 330 * S), 520 * S, rgba("#2E8CFF", 90)))
-    mask = squircle_mask(W, radius)
+    mask = squircle_mask(W, radius, box)
     canvas = Image.alpha_composite(canvas, Image.composite(glass, Image.new("RGBA", (W, W), (0, 0, 0, 0)), mask))
 
     # 外圈亮边与顶部柔光
