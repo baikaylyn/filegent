@@ -41,4 +41,6 @@ macOS 原生文件管理器（Swift + AppKit，arm64，macOS 14+）。
 ## 说明
 
 - 未做 Apple 公证，ad-hoc 签名；首次打开如提示未验证开发者，右键 App → 打开。
-- 当前项目未初始化 Git 仓库，也没有 GitHub 远端；按用户要求暂不上传。
+- 源码仓库（私有）：`git@github.com:baikaylyn/filegent.git`
+- 展示仓库（公开，不含源码）：`git@github.com:baikaylyn/filegent-showcase.git`
+- 构建产物（`build/`、`FileGent.app`、`*.dmg`）不入库，走 `.gitignore`
