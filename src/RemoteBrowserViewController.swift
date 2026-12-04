@@ -835,7 +835,7 @@ final class RemoteConnectViewController: NSViewController {
         profilePopup.action = #selector(profileChanged)
         view.addSubview(profilePopup)
 
-        presetPopup.addItems(withTitles: ["手动配置…", "115 网盘（WebDAV）", "百度网盘（官方授权）", "夸克网盘（授权 / 桥接）"])
+        presetPopup.addItems(withTitles: ["手动配置…", "115 网盘（WebDAV）", "百度网盘（OpenList 桥）", "夸克网盘（OpenList 桥）"])
         presetPopup.target = self
         presetPopup.action = #selector(presetChanged)
         presetPopup.translatesAutoresizingMaskIntoConstraints = false
@@ -1021,26 +1021,35 @@ final class RemoteConnectViewController: NSViewController {
             hostField.stringValue = "https://webdav.115.com"
             portField.stringValue = "443"
             rootField.stringValue = "/"
-            presetHint.stringValue = "在 115 网页版「设置 → 账号安全 → WebDAV 服务」开启并取得用户名 / 密码。"
+            userField.stringValue = ""
+            passwordField.stringValue = ""
+            presetHint.stringValue = "填 115 网页版「设置 → 账号安全 → WebDAV 服务」生成的专用用户名 / 密码，不是登录密码。"
+            presetHint.toolTip = presetHint.stringValue
         case "baidu":
-            presetPopup.selectItem(at: 2)
-            presetHint.stringValue = "需要百度网盘开放平台 AppKey / SecretKey 与 OAuth 授权；未配置前可用 OpenList 的 WebDAV 地址。"
-            let alert = NSAlert()
-            alert.messageText = "百度网盘需要开放平台凭据"
-            alert.informativeText = "百度网盘官方 API 采用 OAuth2.0，必须在开放平台创建应用并取得 AppKey、SecretKey。\n当前 App 不内置第三方开发者密钥，因此还不能直接登录百度账号。你可以：\n1) 提供自己的开放平台凭据，后续版本接入 OAuth；\n2) 先用 OpenList / AList 把百度网盘发布为 WebDAV，再在这里填该地址。"
-            alert.addButton(withTitle: "知道了")
-            alert.runModal()
+            applyOpenListBridge(name: "百度网盘（OpenList）")
+            presetHint.stringValue = "先在 OpenList 里添加自己的百度账号并开启 WebDAV；这里填 OpenList 的用户名/密码，不是百度密码。"
+            presetHint.toolTip = "OpenList 默认 WebDAV 地址：http://127.0.0.1:5244/dav；账号在 OpenList 管理页添加。FileGent 不内置任何百度开发者凭据。"
         case "quark":
-            presetPopup.selectItem(at: 3)
-            presetHint.stringValue = "夸克没有公开文件 API；官方提供的是 Agent Skill 授权，第三方 App 直连需私有接口 / Cookie，稳定性与合规性不足。"
-            let alert = NSAlert()
-            alert.messageText = "夸克网盘暂无稳定公开 API"
-            alert.informativeText = "夸克官方目前通过「网盘 Skill」向 Agent 授权，没有面向普通第三方 App 的公开文件 API。\n\n直接用网页 Cookie 调私有接口容易随版本失效，也可能违反服务条款。建议先用 OpenList / AList 发布为 WebDAV，再在这里连接。"
-            alert.addButton(withTitle: "知道了")
-            alert.runModal()
+            applyOpenListBridge(name: "夸克网盘（OpenList）", presetIndex: 3)
+            presetHint.stringValue = "先在 OpenList 里添加自己的夸克账号并开启 WebDAV；这里填 OpenList 的用户名/密码，不是夸克密码。"
+            presetHint.toolTip = "OpenList 默认 WebDAV 地址：http://127.0.0.1:5244/dav；夸克无公开文件 API，FileGent 只作为通用 WebDAV 客户端。"
+
         default:
             break
         }
+    }
+
+    private func applyOpenListBridge(name: String, presetIndex: Int = 2) {
+        presetPopup.selectItem(at: presetIndex)
+        kindPopup.selectItem(at: 0)
+        applyKindDefaults(forcePort: false)
+        nameField.stringValue = name
+        hostField.stringValue = "http://127.0.0.1:5244/dav"
+        portField.stringValue = "5244"
+        rootField.stringValue = "/"
+        userField.stringValue = ""
+        passwordField.stringValue = ""
+        saveCheck.state = .on
     }
 
     @objc private func deleteBookmark() {

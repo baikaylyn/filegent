@@ -19,6 +19,8 @@ final class SidebarViewController: NSViewController {
         /// 磁盘卷才有的使用率（0~1），其它条目为 nil。
         var usage: Double? = nil
         var capacityDescription: String? = nil
+        /// 最近使用条目不参与「当前目录」高亮推导，避免选中同级文件把父目录的选中抢走。
+        var reflectable: Bool = true
     }
 
     private enum Row {
@@ -73,6 +75,8 @@ final class SidebarViewController: NSViewController {
         observeVolumes()
         NotificationCenter.default.addObserver(self, selector: #selector(marksChanged),
                                                name: FGMarks.changedNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(recentChanged),
+                                               name: RecentItemsStore.changedNotification, object: nil)
     }
 
     @objc private func marksChanged() {
@@ -80,9 +84,15 @@ final class SidebarViewController: NSViewController {
         if let reflectedURL { reflect(currentURL: reflectedURL) }
     }
 
+    @objc private func recentChanged() {
+        rebuildRows()
+        if let reflectedURL { reflect(currentURL: reflectedURL) }
+    }
+
     deinit {
         volumeObservers.forEach { NotificationCenter.default.removeObserver($0) }
         NotificationCenter.default.removeObserver(self, name: FGMarks.changedNotification, object: nil)
+        NotificationCenter.default.removeObserver(self, name: RecentItemsStore.changedNotification, object: nil)
     }
 
     private func buildHeader() {
@@ -205,24 +215,28 @@ final class SidebarViewController: NSViewController {
 
     private func rebuildRows() {
         let fileManager = FileManager.default
-        func standard(_ directory: FileManager.SearchPathDirectory) -> URL? {
-            fileManager.urls(for: directory, in: .userDomainMask).first
-        }
 
         var common: [Entry] = []
         // 主目录放最前：相当于 Windows 的「我的电脑」入口，用户随时能回自己家目录。
+        // 这里直接拼家目录下的标准路径，不用 FileManager.urls(for:in:)：
+        // 后者会为了解析目录去碰 TCC 保护目录，启动时连弹文稿 / 音乐 / 照片 / 桌面 / 下载授权框。
         let home = fileManager.homeDirectoryForCurrentUser
         let homeName = FileManager.default.displayName(atPath: home.path)
         common.append(Entry(title: homeName.isEmpty ? "个人文件夹" : homeName,
                             symbol: "house.fill", url: home))
-        if let url = standard(.desktopDirectory) { common.append(Entry(title: "桌面", symbol: "menubar.dock.rectangle", url: url)) }
-        if let url = standard(.downloadsDirectory) { common.append(Entry(title: "下载", symbol: "arrow.down.circle", url: url)) }
-        if let url = standard(.documentDirectory) { common.append(Entry(title: "文稿", symbol: "doc.text", url: url)) }
-        if let url = standard(.applicationDirectory) { common.append(Entry(title: "应用程序", symbol: "square.grid.2x2", url: url)) }
-        if let url = standard(.moviesDirectory) { common.append(Entry(title: "影片", symbol: "film", url: url)) }
-        if let url = standard(.picturesDirectory) { common.append(Entry(title: "图片", symbol: "photo", url: url)) }
-        if let url = standard(.musicDirectory) { common.append(Entry(title: "音乐", symbol: "music.note", url: url)) }
-        if let url = standard(.trashDirectory) { common.append(Entry(title: "废纸篓", symbol: "trash", url: url)) }
+        func homeFolder(_ name: String) -> URL {
+            home.appendingPathComponent(name, isDirectory: true)
+        }
+        common.append(Entry(title: "桌面", symbol: "menubar.dock.rectangle", url: homeFolder("Desktop")))
+        common.append(Entry(title: "下载", symbol: "arrow.down.circle", url: homeFolder("Downloads")))
+        common.append(Entry(title: "文稿", symbol: "doc.text", url: homeFolder("Documents")))
+        if let url = fileManager.urls(for: .applicationDirectory, in: .userDomainMask).first {
+            common.append(Entry(title: "应用程序", symbol: "square.grid.2x2", url: url))
+        }
+        common.append(Entry(title: "影片", symbol: "film", url: homeFolder("Movies")))
+        common.append(Entry(title: "图片", symbol: "photo", url: homeFolder("Pictures")))
+        common.append(Entry(title: "音乐", symbol: "music.note", url: homeFolder("Music")))
+        common.append(Entry(title: "废纸篓", symbol: "trash", url: homeFolder(".Trash")))
 
         var mounts: [Entry] = []
         let keys: [URLResourceKey] = [.volumeNameKey, .volumeIsLocalKey,
@@ -275,6 +289,19 @@ final class SidebarViewController: NSViewController {
         cloud = FGMarks.pinnedFirst(cloud) { $0.url }
         favoriteEntries = FGMarks.pinnedFirst(favoriteEntries) { $0.url }
 
+        // 最近使用：只取仍然存在的本地路径，最多 8 条；已经在收藏里的路径不重复出现。
+        let favoritePaths = Set(favoriteEntries.map { $0.url.standardizedFileURL.path })
+        let recentEntries: [Entry] = RecentItemsStore.shared.urls
+            .filter { !favoritePaths.contains($0.standardizedFileURL.path) }
+            .prefix(8)
+            .map { url in
+                let isDirectory = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+                return Entry(title: url.lastPathComponent,
+                             symbol: isDirectory ? "clock.arrow.circlepath" : "doc.fill",
+                             url: url,
+                             reflectable: false)
+            }
+
         // 收藏里已经放了主目录，就别在「常用」里再来一行同名同路径的，
         // 否则同一个 wilkins- 出现两遍，用户分不清点的是哪一行。
         let homePath = home.standardizedFileURL.path
@@ -298,6 +325,13 @@ final class SidebarViewController: NSViewController {
         rows.append(.header("常用", collapsed: collapsed.contains("常用")))
         if !collapsed.contains("常用") {
             rows.append(contentsOf: common.map { .entry($0) })
+        }
+
+        if !recentEntries.isEmpty {
+            rows.append(.header("最近使用", collapsed: collapsed.contains("最近使用")))
+            if !collapsed.contains("最近使用") {
+                rows.append(contentsOf: recentEntries.map { .entry($0) })
+            }
         }
 
         if !mounts.isEmpty {
@@ -484,7 +518,20 @@ final class SidebarViewController: NSViewController {
             remove.representedObject = entry.url
             menu.addItem(remove)
         }
+        if RecentItemsStore.shared.contains(entry.url) {
+            menu.addItem(.separator())
+            let recentRemove = NSMenuItem(title: "从最近使用移除",
+                                          action: #selector(removeRecentMenu(_:)), keyEquivalent: "")
+            recentRemove.target = self
+            recentRemove.representedObject = entry.url
+            menu.addItem(recentRemove)
+        }
         return menu
+    }
+
+    @objc private func removeRecentMenu(_ sender: NSMenuItem) {
+        guard let url = sender.representedObject as? URL else { return }
+        RecentItemsStore.shared.remove(url)
     }
 
     @objc private func openInNewWindowMenu(_ sender: NSMenuItem) {
@@ -530,7 +577,7 @@ final class SidebarViewController: NSViewController {
         var bestIndex: Int?
         var bestLength = -1
         for (index, row) in rows.enumerated() {
-            guard case .entry(let entry) = row, entry.url.isFileURL else { continue }
+            guard case .entry(let entry) = row, entry.url.isFileURL, entry.reflectable else { continue }
             let entryPath = entry.url.standardizedFileURL.path
             let prefix = entryPath == "/" ? "/" : entryPath + "/"
             if path == entryPath || (entryPath != "/" && path.hasPrefix(prefix)) {

@@ -39,6 +39,18 @@ final class MainSplitViewController: NSSplitViewController, NSMenuItemValidation
         super.init(nibName: nil, bundle: nil)
     }
 
+    /// 供启动恢复使用：TCC 保护目录不自动打开，避免启动即弹授权框。
+    static func launchSafeURL(_ url: URL) -> URL {
+        let home = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL
+        let protected = ["Desktop", "Documents", "Downloads", "Movies", "Pictures", "Music"]
+        let path = url.standardizedFileURL.path
+        for name in protected {
+            let folder = home.appendingPathComponent(name).standardizedFileURL.path
+            if path == folder || path.hasPrefix(folder + "/") { return home }
+        }
+        return url
+    }
+
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     override func viewDidLoad() {
@@ -291,6 +303,7 @@ final class MainSplitViewController: NSSplitViewController, NSMenuItemValidation
             state.index = state.entries.count - 1
         }
         pane.show(directory: target)
+        RecentItemsStore.shared.record(target)
         updateNavigation(for: pane)
         if pane === activeList {
             sidebar.reflect(currentURL: target)
@@ -420,6 +433,10 @@ final class MainSplitViewController: NSSplitViewController, NSMenuItemValidation
     @objc func menuQuickLook(_ sender: Any?) { activeList.quickLookSelection() }
     @objc func menuBatchRename(_ sender: Any?) { activeList.batchRenameSelection() }
     @objc func menuConnectServer(_ sender: Any?) { openRemoteConnection() }
+    @objc func menuToggleMarquee(_ sender: Any?) {
+        activeList.toggleMarqueeMode()
+    }
+
     @objc func menuViewList(_ sender: Any?) { activeList.setViewMode(.list) }
     @objc func menuViewIcons(_ sender: Any?) { activeList.setViewMode(.icons) }
     @objc func menuViewColumns(_ sender: Any?) { activeList.setViewMode(.columns) }
@@ -730,6 +747,7 @@ extension MainSplitViewController: SidebarDelegate {
 extension MainSplitViewController: FileListDelegate {
     func fileList(_ list: FileListViewController, didActivate item: FileItem) {
         activatePane(list)
+        RecentItemsStore.shared.record(item.url)
         if item.isBrowsableDirectory {
             navigate(to: item.url, push: true, on: list)
         } else {

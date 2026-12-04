@@ -93,6 +93,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         (NSApp.keyWindow?.contentViewController as? MainSplitViewController)?.menuCloseTab(sender)
     }
 
+    @objc func menuToggleMarquee(_ sender: Any?) {
+        (NSApp.keyWindow?.contentViewController as? MainSplitViewController)?.menuToggleMarquee(sender)
+    }
+
     @objc func openInNewWindow(_ notification: Notification) {
         guard let url = notification.object as? URL else { return }
         // 新窗口沿用当前窗口的“排布”：窗格数量、各窗格目录、侧栏/检查器显隐、窗口尺寸，
@@ -301,6 +305,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    @objc private func menuCycleAppearance(_ sender: Any?) {
+        switch FGTheme.mode {
+        case .black: applyAppearanceMode(.dark)
+        case .dark: applyAppearanceMode(.frosted)
+        case .frosted: applyAppearanceMode(.light)
+        case .light: applyAppearanceMode(.black)
+        }
+    }
+
     @objc private func menuDarkAppearance(_ sender: Any?) { applyAppearanceMode(.dark) }
     @objc private func menuBlackAppearance(_ sender: Any?) { applyAppearanceMode(.black) }
     @objc private func menuFrostedAppearance(_ sender: Any?) { applyAppearanceMode(.frosted) }
@@ -348,7 +361,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         mainMenu.addItem(fileItem)
         let fileMenu = NSMenu(title: "文件")
         fileMenu.addItem(item("新建文件夹", #selector(MainSplitViewController.menuNewFolder(_:)), "N", [.command, .shift]))
-        fileMenu.addItem(item("新建空文件", #selector(MainSplitViewController.menuNewFile(_:))))
+        fileMenu.addItem(item("新建空文件", #selector(MainSplitViewController.menuNewFile(_:)), "n", [.command, .option]))
         fileMenu.addItem(item("新建标签页", #selector(menuNewTab(_:)), "t", target: self))
         fileMenu.addItem(item("关闭标签页", #selector(menuCloseTab(_:)), "w", [.command, .shift], target: self))
         fileMenu.addItem(item("打开", #selector(MainSplitViewController.menuOpenSelection(_:)), "o"))
@@ -367,7 +380,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         fileMenu.addItem(item("后退", #selector(MainSplitViewController.menuGoBack(_:)), "["))
         fileMenu.addItem(item("前进", #selector(MainSplitViewController.menuGoForward(_:)), "]"))
         fileMenu.addItem(.separator())
-        fileMenu.addItem(item("批量 / 规则改名", #selector(MainSplitViewController.menuBatchRename(_:)), "R", [.command, .shift]))
+        fileMenu.addItem(item("批量 / 规则改名", #selector(MainSplitViewController.menuBatchRename(_:)), "R", [.command, .option]))
         fileMenu.addItem(item("加星标 / 取消星标", #selector(MainSplitViewController.menuToggleStar(_:)), "t", [.command, .shift]))
         fileMenu.addItem(item("置顶 / 取消置顶", #selector(MainSplitViewController.menuTogglePin(_:)), "t", [.command, .option]))
         fileMenu.addItem(item("连接服务器", #selector(MainSplitViewController.menuConnectServer(_:)), "K"))
@@ -405,10 +418,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let inspector = item("隐藏预览检查器", #selector(MainSplitViewController.menuToggleInspector(_:)), "i", [.command, .option])
         viewMenu.addItem(inspector)
         viewMenu.addItem(item("显示隐藏文件", #selector(MainSplitViewController.menuToggleHiddenFiles(_:)), ".", [.command, .shift]))
+        viewMenu.addItem(item("切换外观（纯黑 → 炫彩 → 薄纱 → 浅色）", #selector(menuCycleAppearance(_:)), "a", [.command, .option], target: self))
         viewMenu.addItem(.separator())
         viewMenu.addItem(item("列表视图", #selector(MainSplitViewController.menuViewList(_:)), "1"))
         viewMenu.addItem(item("图标视图", #selector(MainSplitViewController.menuViewIcons(_:)), "2"))
         viewMenu.addItem(item("分栏视图", #selector(MainSplitViewController.menuViewColumns(_:)), "3"))
+        viewMenu.addItem(item("框选模式（按住 Ctrl 拖拽多选）", #selector(menuToggleMarquee(_:)), "", [], target: self))
         viewMenu.addItem(.separator())
         viewMenu.addItem(item("单栏浏览", #selector(MainSplitViewController.menuPanesOne(_:)), "1", [.control]))
         viewMenu.addItem(item("双栏浏览", #selector(MainSplitViewController.menuPanesTwo(_:)), "2", [.control]))

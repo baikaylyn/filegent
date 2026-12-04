@@ -67,6 +67,20 @@ final class FileListView: NSView {
     private var pressPoint: NSPoint?
     private var pressRow = -1
     private var draggingStarted = false
+    private var marqueeCurrent: NSPoint?
+    private var marqueeDidDrag = false
+    private var marqueeScrollTimer: Timer?
+    /// 框选过程中已经碰到的行；滚动出可视区的行也要保留，避免自动滚动时丢选。
+    private var marqueeHits = IndexSet()
+    /// Ctrl+右键按下后先挂起，拖动超过阈值才真正开始框选；没拖动仍按右键菜单处理。
+    private var ctrlPendingPoint: NSPoint?
+
+    /// 框选模式：从任意位置（包括文件行）拖拽都画框，不再触发文件拖拽。
+    /// 由底栏「框选」按钮临时开启，完成一次框选后自动退出。
+    var marqueeMode = false {
+        didSet { window?.invalidateCursorRects(for: self) }
+    }
+    var onMarqueeFinished: (() -> Void)?
 
     var compactRows = false
     /// 窗格强调色：多窗格时每个窗格一种颜色。
@@ -186,6 +200,7 @@ final class FileListView: NSView {
             indicator.frame = NSRect(x: bounds.width - 6, y: y, width: 4, height: height)
             addSubview(indicator, positioned: .above, relativeTo: nil)
         }
+        if bandOrigin != nil { updateMarqueeSelection() }
     }
 
     override func scrollWheel(with event: NSEvent) {
@@ -227,7 +242,7 @@ final class FileListView: NSView {
 
     private func startScrollAnimation() {
         guard scrollTimer == nil else { return }
-        let timer = Timer(timeInterval: 1.0 / 120.0, repeats: true) { [weak self] _ in
+        let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
             self?.scrollAnimationStep()
         }
         // .common：滚动条拖拽、菜单跟踪期间也继续走，不会卡住。
@@ -260,7 +275,7 @@ final class FileListView: NSView {
         for index in first...last {
             if let row = rowViews[index] {
                 row.update(item: items[index], compact: compactRows)
-                row.accentColor = accentColor
+                if !row.accentColor.isEqual(accentColor) { row.accentColor = accentColor }
                 continue
             }
             let row: FileRowView
@@ -285,6 +300,11 @@ final class FileListView: NSView {
 
     // MARK: - Interaction
 
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        if marqueeMode { addCursorRect(bounds, cursor: .crosshair) }
+    }
+
     override func mouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
         pressPoint = nil
@@ -292,23 +312,12 @@ final class FileListView: NSView {
         draggingStarted = false
         let point = convert(event.locationInWindow, from: nil)
         let row = rowIndex(at: point)
+        if marqueeMode || event.modifierFlags.contains(.control) {
+            startMarquee(at: point, event: event)
+            return
+        }
         guard row >= 0 else {
-            window?.makeFirstResponder(self)
-            bandBaseSelection = event.modifierFlags.contains(.shift) || event.modifierFlags.contains(.command)
-                ? selectedRowIndexes : IndexSet()
-            if !event.modifierFlags.contains(.shift) && !event.modifierFlags.contains(.command) {
-                selectedRowIndexes = IndexSet()
-                updateSelectionAppearance()
-            }
-            bandOrigin = point
-            let band = NSView(frame: NSRect(origin: point, size: .zero))
-            band.wantsLayer = true
-            band.layer?.backgroundColor = accentColor.withAlphaComponent(0.07).cgColor
-            band.layer?.borderColor = accentColor.withAlphaComponent(0.55).cgColor
-            band.layer?.borderWidth = 1
-            band.layer?.cornerRadius = 3
-            addSubview(band, positioned: .above, relativeTo: nil)
-            bandView = band
+            startMarquee(at: point, event: event)
             return
         }
         pressPoint = point
@@ -348,35 +357,150 @@ final class FileListView: NSView {
                 return
             }
         }
-        guard let origin = bandOrigin, let band = bandView else {
+        guard bandOrigin != nil, bandView != nil else {
             super.mouseDragged(with: event)
             return
         }
-        let point = convert(event.locationInWindow, from: nil)
-        let rect = NSRect(x: min(origin.x, point.x), y: min(origin.y, point.y),
-                         width: abs(point.x - origin.x), height: abs(point.y - origin.y))
-        band.frame = rect
+        continueMarqueeDrag(with: event)
+    }
 
-        var hits = IndexSet()
-        for (index, row) in rowViews where row.frame.intersects(rect) {
-            hits.insert(index)
+    private func continueMarqueeDrag(with event: NSEvent) {
+        guard bandOrigin != nil, bandView != nil else { return }
+        let point = convert(event.locationInWindow, from: nil)
+        marqueeCurrent = point
+        if let origin = bandOrigin,
+           hypot(point.x - origin.x, point.y - origin.y) >= 2 {
+            marqueeDidDrag = true
         }
-        selectedRowIndexes = bandBaseSelection.union(hits)
-        updateSelectionAppearance()
+        updateMarqueeSelection()
+        startMarqueeAutoScrollIfNeeded()
     }
 
     override func mouseUp(with event: NSEvent) {
+        let point = convert(event.locationInWindow, from: nil)
+        let row = rowIndex(at: point)
         pressPoint = nil
         pressRow = -1
         draggingStarted = false
         if bandOrigin != nil {
-            bandView?.removeFromSuperview()
-            bandView = nil
-            bandOrigin = nil
+            if marqueeMode, !marqueeDidDrag, row >= 0 {
+                applyMarqueeClick(row: row, event: event)
+            }
+            let wasMode = marqueeMode
+            finishMarquee(restoreSelection: false)
             onSelectionChange?()
+            if wasMode { onMarqueeFinished?() }
             return
         }
         super.mouseUp(with: event)
+    }
+
+    private func startMarquee(at point: NSPoint, event: NSEvent) {
+        let keepsSelection = event.modifierFlags.contains(.shift) || event.modifierFlags.contains(.command)
+        bandBaseSelection = keepsSelection ? selectedRowIndexes : IndexSet()
+        if !keepsSelection {
+            selectedRowIndexes = IndexSet()
+            updateSelectionAppearance()
+        }
+        bandOrigin = point
+        marqueeCurrent = point
+        marqueeDidDrag = false
+        marqueeHits = IndexSet()
+        let band = FGMarqueeView(accent: accentColor)
+        band.frame = NSRect(origin: point, size: .zero)
+        addSubview(band, positioned: .above, relativeTo: nil)
+        bandView = band
+    }
+
+    private func updateMarqueeSelection() {
+        guard let origin = bandOrigin, let current = marqueeCurrent, let band = bandView else { return }
+        let rect = NSRect(x: min(origin.x, current.x), y: min(origin.y, current.y),
+                          width: abs(current.x - origin.x), height: abs(current.y - origin.y))
+        band.frame = rect
+        var hits = IndexSet()
+        for (index, row) in rowViews where row.frame.intersects(rect) {
+            hits.insert(index)
+        }
+        // 框碰到的行只增不减：自动滚动时滚出屏幕的行也保留，才能一次框完整列表。
+        marqueeHits.formUnion(hits)
+        selectedRowIndexes = bandBaseSelection.union(marqueeHits)
+        updateSelectionAppearance()
+    }
+
+    private func applyMarqueeClick(row: Int, event: NSEvent) {
+        guard items.indices.contains(row) else { return }
+        if event.modifierFlags.contains(.command) {
+            if bandBaseSelection.contains(row) {
+                selectedRowIndexes = bandBaseSelection.subtracting(IndexSet(integer: row))
+            } else {
+                selectedRowIndexes = bandBaseSelection.union(IndexSet(integer: row))
+            }
+        } else if event.modifierFlags.contains(.shift), let anchor = bandBaseSelection.first {
+            selectedRowIndexes = bandBaseSelection.union(
+                IndexSet(integersIn: min(anchor, row)...max(anchor, row)))
+        } else {
+            selectedRowIndexes = IndexSet(integer: row)
+        }
+        updateSelectionAppearance()
+    }
+
+    /// 拖到顶部 / 底部时自动滚动；框保持屏幕坐标，滚动后重新命中可见行。
+    private func startMarqueeAutoScrollIfNeeded() {
+        guard marqueeScrollTimer == nil else { return }
+        let timer = Timer(timeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
+            guard let self, self.bandOrigin != nil, let point = self.marqueeCurrent else {
+                self?.stopMarqueeAutoScroll()
+                return
+            }
+            // 鼠标在窗口外松开时 AppKit 仍可能把 mouseUp 送给原视图；若事件没到，
+            // 用按键状态兜底结束，避免选框和「框选中」卡住。
+            if (NSEvent.pressedMouseButtons & 1) == 0 {
+                let wasMode = self.marqueeMode
+                self.finishMarquee(restoreSelection: false)
+                self.onSelectionChange?()
+                if wasMode { self.onMarqueeFinished?() }
+                return
+            }
+            let edge: CGFloat = 26
+            var delta: CGFloat = 0
+            if point.y < edge {
+                delta = -max(3, (edge - point.y) / 3)
+            } else if point.y > self.bounds.height - edge {
+                delta = max(3, (point.y - (self.bounds.height - edge)) / 3)
+            }
+            if delta != 0 {
+                self.scrollTarget = min(max(0, self.scrollTarget + delta), self.maximumOffset)
+                self.revealIndicator()
+                self.startScrollAnimation()
+            }
+            self.updateMarqueeSelection()
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        marqueeScrollTimer = timer
+    }
+
+    private func stopMarqueeAutoScroll() {
+        marqueeScrollTimer?.invalidate()
+        marqueeScrollTimer = nil
+    }
+
+    private func finishMarquee(restoreSelection: Bool) {
+        stopMarqueeAutoScroll()
+        if restoreSelection { selectedRowIndexes = bandBaseSelection }
+        bandView?.removeFromSuperview()
+        bandView = nil
+        bandOrigin = nil
+        marqueeCurrent = nil
+        marqueeDidDrag = false
+        marqueeHits = IndexSet()
+        updateSelectionAppearance()
+    }
+
+    private func cancelMarquee() {
+        guard bandOrigin != nil else { return }
+        finishMarquee(restoreSelection: true)
+        onSelectionChange?()
+        if marqueeMode { onMarqueeFinished?() }
     }
 
     private func restoreFocus() {
@@ -413,6 +537,42 @@ final class FileListView: NSView {
 
     override func rightMouseDown(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
+        // Ctrl+左键在 macOS 会被转成右键；先挂起，拖出距离再框选，单击仍保留右键菜单。
+        if event.modifierFlags.contains(.control) {
+            ctrlPendingPoint = point
+            return
+        }
+        showContextMenu(at: point, event: event)
+    }
+
+    override func rightMouseDragged(with event: NSEvent) {
+        guard let pending = ctrlPendingPoint else {
+            if bandOrigin != nil { continueMarqueeDrag(with: event) }
+            else { super.rightMouseDragged(with: event) }
+            return
+        }
+        let point = convert(event.locationInWindow, from: nil)
+        guard hypot(point.x - pending.x, point.y - pending.y) >= 3 else { return }
+        ctrlPendingPoint = nil
+        startMarquee(at: pending, event: event)
+        continueMarqueeDrag(with: event)
+    }
+
+    override func rightMouseUp(with event: NSEvent) {
+        if bandOrigin != nil {
+            finishMarquee(restoreSelection: false)
+            onSelectionChange?()
+            return
+        }
+        if let pending = ctrlPendingPoint {
+            ctrlPendingPoint = nil
+            showContextMenu(at: pending, event: event)
+            return
+        }
+        super.rightMouseUp(with: event)
+    }
+
+    private func showContextMenu(at point: NSPoint, event: NSEvent) {
         let row = rowIndex(at: point)
         guard row >= 0 else { return }
         clickedRow = row
@@ -427,6 +587,11 @@ final class FileListView: NSView {
     }
 
     override func keyDown(with event: NSEvent) {
+        if event.keyCode == 53 {
+            if bandOrigin != nil { cancelMarquee() }
+            if marqueeMode { onMarqueeFinished?() }
+            return
+        }
         switch event.keyCode {
         case 51, 117:
             onDelete?()
@@ -458,8 +623,13 @@ final class FileListView: NSView {
     }
 
     private func updateSelectionAppearance() {
+        let inMarquee = bandOrigin != nil
         for (index, row) in rowViews {
-            row.isSelected = selectedRowIndexes.contains(index)
+            let selected = selectedRowIndexes.contains(index)
+            guard row.isSelected != selected else { continue }
+            // 框选时每帧都可能命中新行；关掉 0.16s 颜色动画，避免几十个 CALayer 动画叠在一起掉帧。
+            row.selectionAnimationEnabled = !inMarquee
+            row.isSelected = selected
         }
     }
 
@@ -564,12 +734,16 @@ final class FileRowView: NSView {
     private let badgeStack = NSStackView()
     private var trackingArea: NSTrackingArea?
     private var hovering = false
+    private var lastRenderedItem: FileItem?
+    private var lastRenderedCompact: Bool?
 
     var onHover: ((Bool) -> Void)?
 
     var isSelected = false {
         didSet { updateBackground() }
     }
+    /// 框选拖动时关闭选中渐变动画，优先保证跟手。
+    var selectionAnimationEnabled = true
 
     init(item: FileItem, compact: Bool = false) {
         super.init(frame: .zero)
@@ -682,6 +856,9 @@ final class FileRowView: NSView {
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     func update(item: FileItem, compact: Bool) {
+        if lastRenderedItem == item, lastRenderedCompact == compact { return }
+        lastRenderedItem = item
+        lastRenderedCompact = compact
         self.item = item
         self.compact = compact
         nameLabel.stringValue = item.name
@@ -798,7 +975,8 @@ final class FileRowView: NSView {
     private func updateBackground() {
         highlightBar.isHidden = !isSelected
         if isSelected {
-            fgTransitionBackground(layer, to: accentColor.withAlphaComponent(0.145), duration: 0.16)
+            fgTransitionBackground(layer, to: accentColor.withAlphaComponent(0.145),
+                                   duration: selectionAnimationEnabled ? 0.16 : 0)
             layer?.borderColor = accentColor.withAlphaComponent(0.26).cgColor
             layer?.borderWidth = 1
             // 行本身不再投影：阴影作用在整行 alpha 上，会把文件名边缘一起糊掉。
@@ -807,7 +985,7 @@ final class FileRowView: NSView {
             layer?.shadowPath = nil
         } else {
             fgTransitionBackground(layer, to: hovering ? FGTheme.overlay(0.042) : .clear,
-                                   duration: 0.16)
+                                   duration: selectionAnimationEnabled ? 0.16 : 0)
             layer?.borderWidth = 0
             layer?.shadowOpacity = 0
         }

@@ -631,6 +631,35 @@ final class FGButton: NSButton {
     }
 }
 
+/// 框选矩形：不是普通实心浮层，而是「极淡强调色 + 虚线边」，
+/// 既看得清范围，又不会把框里的文件名盖住。
+final class FGMarqueeView: NSView {
+    private let accent: NSColor
+
+    init(accent: NSColor) {
+        self.accent = accent
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.backgroundColor = NSColor.clear.cgColor
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let rect = bounds.insetBy(dx: 0.5, dy: 0.5)
+        let path = NSBezierPath(roundedRect: rect, xRadius: 4, yRadius: 4)
+        accent.withAlphaComponent(0.055).setFill()
+        path.fill()
+        accent.withAlphaComponent(0.72).setStroke()
+        path.lineWidth = 1
+        let dashes: [CGFloat] = [4, 3]
+        dashes.withUnsafeBufferPointer {
+            path.setLineDash($0.baseAddress, count: 2, phase: 0)
+        }
+        path.stroke()
+    }
+}
+
 /// 面包屑里的单个路径段：悬停时浮出一层很淡的底，点击依然是原来的跳转行为。
 /// 磁盘占用条：细、圆、冷渐变，只做信息可视化，不承接任何交互。
 final class FGBarView: NSView {
@@ -767,6 +796,11 @@ func fgAnimateSpring(_ duration: Double = 0.34, _ animations: @escaping () -> Vo
 /// 背景色渐变而不是硬切。CALayer 在视图层里默认不加隐式动画，这里显式补一条。
 func fgTransitionBackground(_ layer: CALayer?, to color: NSColor, duration: Double = 0.18) {
     guard let layer else { return }
+    if duration <= 0 {
+        layer.removeAnimation(forKey: "fg.bg")
+        layer.backgroundColor = color.cgColor
+        return
+    }
     let from = layer.presentation()?.backgroundColor ?? layer.backgroundColor
     let animation = CABasicAnimation(keyPath: "backgroundColor")
     animation.fromValue = from

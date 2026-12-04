@@ -15,7 +15,9 @@ protocol FileListDelegate: AnyObject {
 final class FileListViewController: NSViewController {
     weak var delegate: FileListDelegate?
 
-    private(set) var currentURL: URL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
+    /// 默认先落在主目录，不要用 Documents：后者在未授权时会弹「文稿」TCC，
+    /// 而且启动时还没真正需要读那个目录。
+    private(set) var currentURL: URL = FileManager.default.homeDirectoryForCurrentUser
     private(set) var visibleItems: [FileItem] = []
     private var sortKey: FileSortKey = .name
     private var ascending = true
@@ -65,6 +67,9 @@ final class FileListViewController: NSViewController {
     private let columnView = FileColumnView()
     private var viewMode: ViewMode = .list
     private let viewSwitch = NSSegmentedControl()
+    /// 底栏「框选」：开启后可在列表任意位置拖出矩形；完成一次自动收起，
+    /// 避免用户下一次想拖文件时还在框选模式里。
+    private let marqueeButton = NSButton(title: "框选", target: nil, action: nil)
     /// 面包屑：每一段都是可直接点击的按钮，点哪段跳到哪层，不再弹菜单。
     private let pathBar = NSStackView()
     private let pathStackView = NSView()
@@ -522,6 +527,8 @@ final class FileListViewController: NSViewController {
         table.fileUndoManager = fileUndo
         iconView.fileUndoManager = fileUndo
         columnView.fileUndoManager = fileUndo
+        table.onMarqueeFinished = { [weak self] in self?.setMarqueeMode(false) }
+        iconView.onMarqueeFinished = { [weak self] in self?.setMarqueeMode(false) }
         iconView.isHidden = true
         columnView.isHidden = true
     }
@@ -583,6 +590,19 @@ final class FileListViewController: NSViewController {
         viewSwitch.action = #selector(viewModeChanged)
         viewSwitch.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(viewSwitch)
+
+        marqueeButton.isBordered = false
+        marqueeButton.bezelStyle = .inline
+        marqueeButton.font = FGTheme.font(10.5, .medium)
+        marqueeButton.contentTintColor = FGTheme.textDim
+        marqueeButton.toolTip = "框选模式：也可直接按住 Ctrl 拖拽画框；Esc 取消"
+        marqueeButton.target = self
+        marqueeButton.action = #selector(toggleMarqueeMode)
+        marqueeButton.wantsLayer = true
+        marqueeButton.layer?.cornerRadius = 6
+        marqueeButton.layer?.cornerCurve = .continuous
+        marqueeButton.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(marqueeButton)
 
         transferProgress.style = .bar
         transferProgress.isIndeterminate = false
@@ -646,9 +666,13 @@ final class FileListViewController: NSViewController {
             viewSwitch.centerXAnchor.constraint(equalTo: view.centerXAnchor),
             viewSwitch.centerYAnchor.constraint(equalTo: countLabel.centerYAnchor),
             viewSwitch.widthAnchor.constraint(equalToConstant: 104),
+            marqueeButton.leadingAnchor.constraint(equalTo: viewSwitch.trailingAnchor, constant: 8),
+            marqueeButton.centerYAnchor.constraint(equalTo: viewSwitch.centerYAnchor),
+            marqueeButton.widthAnchor.constraint(equalToConstant: 44),
+            marqueeButton.heightAnchor.constraint(equalToConstant: 22),
             capacityLabel.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -14),
             capacityLabel.centerYAnchor.constraint(equalTo: countLabel.centerYAnchor),
-            capacityLabel.leadingAnchor.constraint(greaterThanOrEqualTo: viewSwitch.trailingAnchor, constant: 8),
+            capacityLabel.leadingAnchor.constraint(greaterThanOrEqualTo: marqueeButton.trailingAnchor, constant: 8),
 
             transferProgress.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             transferProgress.trailingAnchor.constraint(equalTo: view.trailingAnchor),
@@ -847,7 +871,15 @@ final class FileListViewController: NSViewController {
         didRestoreTabs = true
         isRestoringTabs = true
         defer { isRestoringTabs = false }
-        tabs = paths.map { PaneTab(url: URL(fileURLWithPath: $0)) }
+        // 启动恢复时跳过 TCC 保护目录（桌面 / 文稿 / 下载 / 影片 / 图片 / 音乐），
+        // 先回到主目录；等用户主动点侧栏再按需授权，避免一开 App 连弹授权框。
+        var seen = Set<String>()
+        let restored = paths.compactMap { path -> PaneTab? in
+            let url = MainSplitViewController.launchSafeURL(URL(fileURLWithPath: path))
+            guard seen.insert(url.path).inserted else { return nil }
+            return PaneTab(url: url)
+        }
+        tabs = restored.isEmpty ? [PaneTab(url: FileManager.default.homeDirectoryForCurrentUser)] : restored
         activeTabIndex = min(max(UserDefaults.standard.integer(forKey: key + ".active"), 0), tabs.count - 1)
         rebuildTabBar()
         show(directory: tabs[activeTabIndex].url)
@@ -2209,12 +2241,47 @@ final class FileListViewController: NSViewController {
         setViewMode(ViewMode(rawValue: viewSwitch.selectedSegment) ?? .list)
     }
 
+    @objc func toggleMarqueeMode() {
+        guard viewMode != .columns else { return }
+        setMarqueeMode(!table.marqueeMode)
+    }
+
+    /// 框选是临时模式：开启后底栏按钮高亮，完成一次选择 / 按 Esc 自动收起。
+    private func setMarqueeMode(_ active: Bool) {
+        if active, viewMode == .columns {
+            setMarqueeMode(false)
+            return
+        }
+        table.marqueeMode = active
+        iconView.marqueeMode = active
+        marqueeButton.title = active ? "框选中" : "框选"
+        marqueeButton.contentTintColor = active ? FGTheme.accent : FGTheme.textDim
+        marqueeButton.layer?.backgroundColor = active
+            ? FGTheme.accent.withAlphaComponent(0.13).cgColor
+            : NSColor.clear.cgColor
+        if active, viewMode != .columns {
+            let target: NSView = viewMode == .icons ? iconView : table
+            // 菜单快捷键触发时菜单还在 tracking，立即改第一响应者可能失败；
+            // 等这次事件结束后再聚焦，保证紧接着的拖拽落在列表 / 图标视图上。
+            DispatchQueue.main.async { [weak self, weak target] in
+                guard let self, let target, self.table.marqueeMode || self.iconView.marqueeMode else { return }
+                self.view.window?.makeFirstResponder(target)
+            }
+        }
+    }
+
+    private func endMarqueeMode() {
+        setMarqueeMode(false)
+    }
+
     var currentViewMode: ViewMode { viewMode }
 
     func setViewMode(_ mode: ViewMode) {
         let preserved = selectedIndexes
         viewMode = mode
         viewSwitch.selectedSegment = mode.rawValue
+        if mode == .columns { setMarqueeMode(false) }
+        marqueeButton.isHidden = mode == .columns
         table.isHidden = mode != .list
         iconView.isHidden = mode != .icons
         columnView.isHidden = mode != .columns
@@ -2368,6 +2435,9 @@ final class FileListViewController: NSViewController {
         menu.addItem(.separator())
         menu.addItem(withTitle: "新建空文件", action: #selector(ctxNewFile), keyEquivalent: "")
         menu.addItem(withTitle: "在 Finder 中显示", action: #selector(ctxReveal), keyEquivalent: "")
+        if let first = selectedItems.first, first.isBrowsableDirectory {
+            menu.addItem(withTitle: "在终端中打开", action: #selector(ctxOpenTerminal), keyEquivalent: "")
+        }
         menu.addItem(withTitle: "重命名", action: #selector(ctxRename), keyEquivalent: "")
         menu.addItem(withTitle: "批量 / 规则改名…", action: #selector(ctxBatchRename), keyEquivalent: "")
         menu.addItem(withTitle: "拷贝路径", action: #selector(ctxCopyPath), keyEquivalent: "")
@@ -2416,6 +2486,14 @@ final class FileListViewController: NSViewController {
     @objc private func ctxCut() { copySelection(cut: true) }
     @objc private func ctxPaste() { pasteClipboard() }
     @objc private func ctxPlay() { playSelection() }
+    @objc private func ctxOpenTerminal() {
+        guard let item = selectedItems.first, item.isBrowsableDirectory else { return }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+        process.arguments = ["-a", "Terminal", item.url.path]
+        do { try process.run() } catch { NSSound.beep() }
+    }
+
     @objc private func ctxReveal() { revealSelection() }
     @objc private func ctxRename() { renameSelection() }
     @objc private func ctxBatchRename() { batchRenameSelection() }
