@@ -39,8 +39,18 @@ final class FolderSizeCenter {
         if let invalidateObserver { NotificationCenter.default.removeObserver(invalidateObserver) }
     }
 
+    /// 家目录本身、以及家目录下受 TCC 保护的文件夹不做自动递归，
+    /// 否则启动列家目录就会去读桌面 / 文稿 / 下载 / 音乐，立刻弹授权框。
+    static func canAutoMeasure(_ url: URL) -> Bool {
+        let home = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL
+        if url.standardizedFileURL == home { return false }
+        if FileItem.isTCCProtectedHomePath(url) { return false }
+        return true
+    }
+
     /// 取当前应显示的大小文案；没算过就返回「计算中」，让用户知道不是坏掉了。
     func sizeDescription(for url: URL) -> String {
+        guard FolderSizeCenter.canAutoMeasure(url) else { return "—" }
         let key = url.standardizedFileURL.path
         if let entry = cache[key], Date().timeIntervalSince(entry.date) < maxAge {
             guard let size = entry.size else { return "—" }
@@ -52,6 +62,7 @@ final class FolderSizeCenter {
 
     /// 行显示时调用，重复请求会被 pending 集合挡掉。
     func request(_ url: URL) {
+        guard FolderSizeCenter.canAutoMeasure(url) else { return }
         let key = url.standardizedFileURL.path
         if let entry = cache[key], Date().timeIntervalSince(entry.date) < maxAge { return }
         guard !pending.contains(key) else { return }
@@ -73,6 +84,7 @@ final class FolderSizeCenter {
     static func measuredSize(for url: URL) -> Int64? { compute(url) }
 
     private static func compute(_ url: URL) -> Int64? {
+        guard canAutoMeasure(url) else { return nil }
         let keys: Set<URLResourceKey> = [.totalFileAllocatedSizeKey, .fileAllocatedSizeKey,
                                         .fileSizeKey, .isDirectoryKey]
         guard let enumerator = FileManager.default.enumerator(

@@ -139,6 +139,7 @@ final class PreviewViewController: NSViewController {
         items = []
         siblings = []
         iconView.image = nil
+        iconView.contentTintColor = nil
         nameLabel.stringValue = ""
         metaLabel.stringValue = ""
         transferTray.setDestination(nil)
@@ -157,7 +158,13 @@ final class PreviewViewController: NSViewController {
             showFolderDetails(url: directory)
             return
         }
-        iconView.image = NSWorkspace.shared.icon(forFile: first.url.path)
+        if first.isBrowsableDirectory {
+            iconView.image = FGTheme.symbol("folder.fill", size: 40)
+            iconView.contentTintColor = FGTheme.accent
+        } else {
+            iconView.image = NSWorkspace.shared.icon(forFile: first.url.path)
+            iconView.contentTintColor = nil
+        }
 
         if selection.count > 1 {
             nameLabel.stringValue = "\(selection.count) 个项目"
@@ -355,29 +362,30 @@ final class PreviewViewController: NSViewController {
     private static func folderSummary(for url: URL) -> FolderSummary {
         var summary = FolderSummary()
         let fm = FileManager.default
-        let directKeys: [URLResourceKey] = [.isDirectoryKey]
         if let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .creationDateKey]) {
             summary.modified = values.contentModificationDate
             summary.created = values.creationDate
         }
-        let children = (try? fm.contentsOfDirectory(at: url, includingPropertiesForKeys: directKeys,
+        // 不预取 keys：家目录下受保护子目录会在枚举时被批量读元数据。
+        let children = (try? fm.contentsOfDirectory(at: url, includingPropertiesForKeys: nil,
                                                     options: [.skipsHiddenFiles])) ?? []
         summary.readable = (try? fm.contentsOfDirectory(atPath: url.path)) != nil
         summary.directCount = children.count
         var recent: [(name: String, date: Date)] = []
         for child in children {
-            let values = try? child.resourceValues(forKeys: [.isDirectoryKey, .contentModificationDateKey])
-            if values?.isDirectory == true {
+            let item = FileItem(url: child)
+            if item.isBrowsableDirectory {
                 summary.directFolders += 1
             } else {
                 summary.directFiles += 1
             }
-            if let date = values?.contentModificationDate {
+            if let date = item.modified {
                 recent.append((child.lastPathComponent, date))
             }
         }
         summary.recent = Array(recent.sorted { $0.date > $1.date }.prefix(5))
-        summary.totalSize = FolderSizeCenter.measuredSize(for: url)
+        summary.totalSize = FolderSizeCenter.canAutoMeasure(url)
+            ? FolderSizeCenter.measuredSize(for: url) : nil
         return summary
     }
 
@@ -453,7 +461,8 @@ final class PreviewViewController: NSViewController {
     /// 文件夹信息卡：既用于「选中一个文件夹」，也用于「当前目录没选中任何东西」。
     private func showFolderDetails(url: URL) {
         let folderName = url.lastPathComponent.isEmpty ? url.path : url.lastPathComponent
-        iconView.image = NSWorkspace.shared.icon(forFile: url.path)
+        iconView.image = FGTheme.symbol("folder.fill", size: 40)
+        iconView.contentTintColor = FGTheme.accent
         nameLabel.stringValue = folderName
         metaLabel.stringValue = "文件夹 · 统计中…"
 

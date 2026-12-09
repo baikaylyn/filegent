@@ -22,6 +22,24 @@ struct FileItem: Hashable {
 
     static let archiveExtensions: Set<String> = ["zip", "tar", "tgz", "gz", "bz2", "xz", "7z", "rar", "zst"]
 
+    /// 家目录下这几个文件夹受 TCC 保护。启动列家目录时如果对它们逐个读
+    /// `contentTypeKey` / `creationDateKey`，会触发桌面 / 文稿 / 下载 / 音乐 / 照片授权弹窗。
+    /// 这里只给一个「是文件夹」的轻量条目，等用户主动点进去再读真实内容。
+    private static let protectedHomeNames: Set<String> = [
+        "Desktop", "Documents", "Downloads", "Movies", "Pictures", "Music"
+    ]
+
+    private static func isProtectedHomeDirectory(_ url: URL) -> Bool {
+        isTCCProtectedHomePath(url)
+    }
+
+    /// 家目录下受 TCC 保护的文件夹，供扫描 / 体积统计统一跳过自动递归。
+    static func isTCCProtectedHomePath(_ url: URL) -> Bool {
+        let home = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL
+        return url.deletingLastPathComponent().standardizedFileURL == home
+            && protectedHomeNames.contains(url.lastPathComponent)
+    }
+
     var isVideo: Bool {
         if type?.conforms(to: .movie) == true { return true }
         return FileItem.videoExtensions.contains(url.pathExtension.lowercased())
@@ -75,6 +93,29 @@ struct FileItem: Hashable {
     init(url: URL) {
         self.url = url
         self.name = url.lastPathComponent
+        if FileItem.isProtectedHomeDirectory(url) {
+            var isDir = true
+            var itemSize: Int64 = 0
+            var itemModified: Date?
+            var itemCreated: Date?
+            // 只走 lstat 拿目录类型 / 时间 / 大小，不读目录内容，也不碰 UTType。
+            var info = Darwin.stat()
+            if Darwin.lstat(url.path, &info) == 0 {
+                isDir = (info.st_mode & S_IFMT) == S_IFDIR
+                itemSize = Int64(info.st_size)
+                itemModified = Date(timeIntervalSince1970: TimeInterval(info.st_mtimespec.tv_sec))
+                itemCreated = Date(timeIntervalSince1970: TimeInterval(info.st_birthtimespec.tv_sec))
+            }
+            self.isDirectory = isDir
+            self.isPackage = false
+            self.size = itemSize
+            self.modified = itemModified
+            self.created = itemCreated
+            self.type = nil
+            self.isRemote = false
+            self.isLocked = false
+            return
+        }
         let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isPackageKey, .fileSizeKey,
                                                       .contentModificationDateKey, .creationDateKey,
                                                       .contentTypeKey, .isUserImmutableKey])
@@ -135,13 +176,14 @@ enum FileScanner {
     /// 带错误回执的列目录：调用方要能区分「真的空」和「读不了（没权限）」。
     static func listResult(directory: URL, showHidden: Bool, sort: FileSortKey,
                            ascending: Bool, filter: String) -> (items: [FileItem], error: Error?) {
-        let keys: [URLResourceKey] = [.isDirectoryKey, .isPackageKey, .fileSizeKey,
-                                      .contentModificationDateKey, .creationDateKey, .contentTypeKey]
         var options: FileManager.DirectoryEnumerationOptions = [.skipsSubdirectoryDescendants]
         if !showHidden { options.insert(.skipsHiddenFiles) }
         do {
+            // 不在这里预取 resource keys：家目录下 Desktop / Documents / Downloads / Music
+            // 等受 TCC 保护的子目录会在枚举时被批量预读，启动就弹授权框。
+            // FileItem.init 会按需读取；受保护目录只走 lstat 轻量分支。
             let urls = try FileManager.default.contentsOfDirectory(at: directory,
-                                                                  includingPropertiesForKeys: keys,
+                                                                  includingPropertiesForKeys: nil,
                                                                   options: options)
             var items = urls.map(FileItem.init)
             if !filter.isEmpty {
