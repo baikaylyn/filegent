@@ -177,15 +177,15 @@ enum FileScanner {
     static func listResult(directory: URL, showHidden: Bool, sort: FileSortKey,
                            ascending: Bool, filter: String) -> (items: [FileItem], error: Error?) {
         var options: FileManager.DirectoryEnumerationOptions = [.skipsSubdirectoryDescendants]
-        if !showHidden { options.insert(.skipsHiddenFiles) }
         do {
-            // 不在这里预取 resource keys：家目录下 Desktop / Documents / Downloads / Music
-            // 等受 TCC 保护的子目录会在枚举时被批量预读，启动就弹授权框。
-            // FileItem.init 会按需读取；受保护目录只走 lstat 轻量分支。
+            // 不在这里预取 resource keys，也不交给系统 .skipsHiddenFiles：
+            // 后者会让枚举器为每个子项判断隐藏状态，家目录下受 TCC 保护的
+            // Desktop / Documents 等仍可能被提前访问，启动就弹授权框。
             let urls = try FileManager.default.contentsOfDirectory(at: directory,
                                                                   includingPropertiesForKeys: nil,
                                                                   options: options)
             var items = urls.map(FileItem.init)
+            if !showHidden { items.removeAll { $0.name.hasPrefix(".") } }
             if !filter.isEmpty {
                 items = items.filter { $0.name.localizedCaseInsensitiveContains(filter) }
             }

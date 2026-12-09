@@ -366,9 +366,10 @@ final class PreviewViewController: NSViewController {
             summary.modified = values.contentModificationDate
             summary.created = values.creationDate
         }
-        // 不预取 keys：家目录下受保护子目录会在枚举时被批量读元数据。
-        let children = (try? fm.contentsOfDirectory(at: url, includingPropertiesForKeys: nil,
-                                                    options: [.skipsHiddenFiles])) ?? []
+        // 不预取 keys，也不让系统枚举器判断隐藏状态；隐藏项在下面手动过滤。
+        let allChildren = (try? fm.contentsOfDirectory(at: url, includingPropertiesForKeys: nil,
+                                                       options: [])) ?? []
+        let children = allChildren.filter { !$0.lastPathComponent.hasPrefix(".") }
         summary.readable = (try? fm.contentsOfDirectory(atPath: url.path)) != nil
         summary.directCount = children.count
         var recent: [(name: String, date: Date)] = []
