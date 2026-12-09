@@ -99,7 +99,14 @@ final class MainSplitViewController: NSSplitViewController, NSMenuItemValidation
             self?.activeList.selectSibling(offset: delta)
         }
 
-        let start = initialURL ?? FileManager.default.homeDirectoryForCurrentUser
+        // 没有显式 --open 时不要先扫家目录：家目录里的媒体 / 照片目录会让
+        // 系统在启动阶段判定 TCC。优先落到用户的「开发台」（存在时），
+        // 否则落到 /Applications；两者都不含家目录受保护子项。
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let defaultStart = FileManager.default.fileExists(atPath: home.appendingPathComponent("开发台").path)
+            ? home.appendingPathComponent("开发台", isDirectory: true)
+            : URL(fileURLWithPath: "/Applications", isDirectory: true)
+        let start = initialURL ?? defaultStart
         navigate(to: start, push: true, on: fileList)
         browserHost.setActiveIndex(0)
         assignTabPersistenceKeys()

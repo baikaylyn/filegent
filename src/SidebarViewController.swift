@@ -239,26 +239,42 @@ final class SidebarViewController: NSViewController {
         common.append(Entry(title: "废纸篓", symbol: "trash", url: homeFolder(".Trash")))
 
         var mounts: [Entry] = []
-        let keys: [URLResourceKey] = [.volumeNameKey, .volumeIsLocalKey,
-                                      .volumeTotalCapacityKey, .volumeAvailableCapacityKey]
-        if let volumes = fileManager.mountedVolumeURLs(includingResourceValuesForKeys: keys, options: [.skipHiddenVolumes]) {
-            for url in volumes {
-                let values = try? url.resourceValues(forKeys: Set(keys))
-                let title = values?.volumeName ?? url.lastPathComponent
-                let isLocal = values?.volumeIsLocal ?? true
-                let symbol = url.path == "/" ? "internaldrive" : (isLocal ? "externaldrive" : "network")
-                let total = Double(values?.volumeTotalCapacity ?? 0)
-                let available = Double(values?.volumeAvailableCapacity ?? 0)
-                var usage: Double? = nil
-                var description: String? = nil
-                if total > 0 {
-                    let used = max(0, total - available)
-                    usage = min(1, used / total)
-                    description = "已用 \(ByteCountFormatter.string(fromByteCount: Int64(used), countStyle: .file)) / " +
-                                  "共 \(ByteCountFormatter.string(fromByteCount: Int64(total), countStyle: .file))"
+        // 不在枚举时预取卷容量：预取会让系统对每个外接卷做访问判定，
+        // 启动就弹「可移除卷」授权框。根卷容量安全可读，外接卷先只列名称，
+        // 用户点进去后再由文件列表按需读容量。
+        // mountedVolumeURLs 会为外接卷做访问判定，启动就弹「可移除卷」。
+        // 改成直接列 /Volumes 的名字（根卷另加），只构造 URL，不读卷元数据。
+        var volumeURLs: [URL] = [URL(fileURLWithPath: "/")]
+        if let names = try? fileManager.contentsOfDirectory(atPath: "/Volumes") {
+            let rootName = fileManager.displayName(atPath: "/")
+            volumeURLs.append(contentsOf: names
+                .filter { !$0.hasPrefix(".") && $0 != rootName }
+                .map { URL(fileURLWithPath: "/Volumes/" + $0, isDirectory: true) })
+        }
+        if !volumeURLs.isEmpty {
+            for url in volumeURLs {
+                if url.path == "/" {
+                    let keys: Set<URLResourceKey> = [.volumeNameKey, .volumeTotalCapacityKey,
+                                                     .volumeAvailableCapacityKey]
+                    let values = try? url.resourceValues(forKeys: keys)
+                    let total = Double(values?.volumeTotalCapacity ?? 0)
+                    let available = Double(values?.volumeAvailableCapacity ?? 0)
+                    var usage: Double? = nil
+                    var description: String? = nil
+                    if total > 0 {
+                        let used = max(0, total - available)
+                        usage = min(1, used / total)
+                        description = "已用 \(ByteCountFormatter.string(fromByteCount: Int64(used), countStyle: .file)) / " +
+                                      "共 \(ByteCountFormatter.string(fromByteCount: Int64(total), countStyle: .file))"
+                    }
+                    let title = values?.volumeName ?? "Macintosh HD"
+                    mounts.append(Entry(title: title, symbol: "internaldrive", url: url,
+                                        usage: usage, capacityDescription: description))
+                } else {
+                    let title = url.lastPathComponent
+                    mounts.append(Entry(title: title.isEmpty ? "磁盘" : title,
+                                        symbol: "externaldrive", url: url))
                 }
-                mounts.append(Entry(title: title.isEmpty ? "磁盘" : title, symbol: symbol, url: url,
-                                    usage: usage, capacityDescription: description))
             }
         }
 

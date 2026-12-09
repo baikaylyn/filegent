@@ -26,13 +26,27 @@ final class MainWindowController: NSWindowController {
         window.center()
         if isPrimary {
             window.setFrameAutosaveName("FileGentMainWindow")
+            Self.clampToVisibleScreen(window)
         }
+    }
+
+    /// 多显示器拔插后，autosave 可能把主窗口留在屏幕外；启动时拉回主屏中央。
+    private static func clampToVisibleScreen(_ window: NSWindow) {
+        guard let screen = NSScreen.main ?? NSScreen.screens.first else { return }
+        // 只认主屏：副屏可能是虚拟屏 / 已拔掉的扩展屏，窗口落在那里用户看不到。
+        let area = screen.visibleFrame
+        guard !window.frame.intersects(area) else { return }
+        var frame = window.frame
+        frame.origin.x = area.midX - frame.width / 2
+        frame.origin.y = area.midY - frame.height / 2
+        window.setFrame(frame, display: false)
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     override func showWindow(_ sender: Any?) {
         super.showWindow(sender)
+        if let window { Self.clampToVisibleScreen(window) }
         if homeFrame == .zero, let window { homeFrame = window.frame }
     }
 

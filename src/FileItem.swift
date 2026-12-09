@@ -94,23 +94,14 @@ struct FileItem: Hashable {
         self.url = url
         self.name = url.lastPathComponent
         if FileItem.isProtectedHomeDirectory(url) {
-            var isDir = true
-            var itemSize: Int64 = 0
-            var itemModified: Date?
-            var itemCreated: Date?
-            // 只走 lstat 拿目录类型 / 时间 / 大小，不读目录内容，也不碰 UTType。
-            var info = Darwin.stat()
-            if Darwin.lstat(url.path, &info) == 0 {
-                isDir = (info.st_mode & S_IFMT) == S_IFDIR
-                itemSize = Int64(info.st_size)
-                itemModified = Date(timeIntervalSince1970: TimeInterval(info.st_mtimespec.tv_sec))
-                itemCreated = Date(timeIntervalSince1970: TimeInterval(info.st_birthtimespec.tv_sec))
-            }
-            self.isDirectory = isDir
+            // 连 lstat 也不做：TCC 保护的目录，单是 stat 其路径就可能被记为一次访问，
+            // 启动列家目录时逐个 stat 会弹桌面 / 文稿 / 下载 / 照片 / 音乐授权框。
+            // 这里给纯占位条目，时间和大小都显示「—」；用户主动进入后再读真实内容。
+            self.isDirectory = true
             self.isPackage = false
-            self.size = itemSize
-            self.modified = itemModified
-            self.created = itemCreated
+            self.size = 0
+            self.modified = nil
+            self.created = nil
             self.type = nil
             self.isRemote = false
             self.isLocked = false
