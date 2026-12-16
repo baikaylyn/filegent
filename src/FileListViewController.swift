@@ -91,6 +91,8 @@ final class FileListViewController: NSViewController {
     private let searchField = NSSearchField()
     private let searchScope = NSButton(checkboxWithTitle: "子文件夹", target: nil, action: nil)
     private var searchScopeWidth: NSLayoutConstraint!
+    private var searchScopeNaturalWidth: CGFloat = 78
+    private var filterPopupNaturalWidth: CGFloat = 80
     private var compactHeader = false
     private let sortPopup = NSPopUpButton(frame: .zero, pullsDown: false)
     private let filterPopup = NSPopUpButton(frame: .zero, pullsDown: false)
@@ -321,6 +323,7 @@ final class FileListViewController: NSViewController {
         searchField.backgroundColor = .clear
         searchField.focusRingType = .none
         searchField.font = FGTheme.font(11.5)
+        searchField.textColor = FGTheme.text
         searchField.placeholderString = "搜索文件与文件夹"
         searchField.delegate = self
         searchPanel.addSubview(searchField)
@@ -328,6 +331,10 @@ final class FileListViewController: NSViewController {
         searchScope.translatesAutoresizingMaskIntoConstraints = false
         searchScope.font = FGTheme.font(10.5)
         searchScope.contentTintColor = FGTheme.accent
+        // 复选框标题在自定义外观下会退回黑色（1.0.10 截图里就几乎看不见），显式给浅色。
+        searchScope.attributedTitle = NSAttributedString(
+            string: "子文件夹",
+            attributes: [.font: FGTheme.font(10.5), .foregroundColor: FGTheme.textDim])
         searchScope.state = .on
         searchScope.toolTip = "搜索当前文件夹及所有子文件夹"
         searchScope.target = self
@@ -337,7 +344,8 @@ final class FileListViewController: NSViewController {
         sortPopup.translatesAutoresizingMaskIntoConstraints = false
         sortPopup.isBordered = false
         sortPopup.font = FGTheme.font(11)
-        sortPopup.addItems(withTitles: ["名称", "修改日期", "大小", "创建日期"])
+        let sortTitles = ["名称", "修改日期", "大小", "创建日期"]
+        sortPopup.addItems(withTitles: sortTitles)
         sortPopup.target = self
         sortPopup.action = #selector(sortChanged)
         sortPopup.wantsLayer = true
@@ -348,8 +356,9 @@ final class FileListViewController: NSViewController {
         filterPopup.translatesAutoresizingMaskIntoConstraints = false
         filterPopup.isBordered = false
         filterPopup.font = FGTheme.font(11)
-        filterPopup.addItems(withTitles: ["全部", "文件夹", "图片", "视频", "音频",
-                                          "文档", "压缩包", "今天", "最近 7 天", "> 100 MB"])
+        let filterTitles = ["全部", "文件夹", "图片", "视频", "音频",
+                            "文档", "压缩包", "今天", "最近 7 天", "> 100 MB"]
+        filterPopup.addItems(withTitles: filterTitles)
         filterPopup.target = self
         filterPopup.action = #selector(filterChanged)
         filterPopup.wantsLayer = true
@@ -425,7 +434,7 @@ final class FileListViewController: NSViewController {
 
             sortPopup.trailingAnchor.constraint(equalTo: directionButton.leadingAnchor, constant: -6),
             sortPopup.centerYAnchor.constraint(equalTo: searchPanel.centerYAnchor),
-            sortPopup.widthAnchor.constraint(equalToConstant: 84),
+            sortPopup.widthAnchor.constraint(equalToConstant: Self.popupWidth(for: sortTitles, font: FGTheme.font(11))),
             sortPopup.heightAnchor.constraint(equalToConstant: 26),
 
             searchPanel.trailingAnchor.constraint(equalTo: filterPopup.leadingAnchor, constant: -5),
@@ -434,10 +443,19 @@ final class FileListViewController: NSViewController {
             searchScope.centerYAnchor.constraint(equalTo: searchPanel.centerYAnchor),
             searchScope.trailingAnchor.constraint(equalTo: sortPopup.leadingAnchor, constant: -3)
         ])
-        searchScopeWidth = searchScope.widthAnchor.constraint(equalToConstant: 64)
+        // 宽度按真实文字量算：固定 64pt 装不下 4 个汉字 + 复选框，会把「子文件夹」截断。
+        searchScopeNaturalWidth = ceil(searchScope.fittingSize.width) + 4
+        filterPopupNaturalWidth = Self.popupWidth(for: filterTitles, font: FGTheme.font(11))
+        searchScopeWidth = searchScope.widthAnchor.constraint(equalToConstant: searchScopeNaturalWidth)
         searchScopeWidth.isActive = true
-        filterPopupWidth = filterPopup.widthAnchor.constraint(equalToConstant: 66)
+        filterPopupWidth = filterPopup.widthAnchor.constraint(equalToConstant: filterPopupNaturalWidth)
         filterPopupWidth.isActive = true
+    }
+
+    /// 下拉按钮：最长条目文字宽 + 右侧箭头与内边距。
+    private static func popupWidth(for titles: [String], font: NSFont) -> CGFloat {
+        let widest = titles.map { ($0 as NSString).size(withAttributes: [.font: font]).width }.max() ?? 0
+        return ceil(widest) + 36
     }
 
     override func viewDidLayout() {
@@ -449,9 +467,9 @@ final class FileListViewController: NSViewController {
         guard compact != compactHeader else { return }
         compactHeader = compact
         searchScope.isHidden = compact
-        searchScopeWidth.constant = compact ? 0 : 64
+        searchScopeWidth.constant = compact ? 0 : searchScopeNaturalWidth
         filterPopup.isHidden = compact
-        filterPopupWidth.constant = compact ? 0 : 66
+        filterPopupWidth.constant = compact ? 0 : filterPopupNaturalWidth
     }
 
     private func buildBrowsers() {
@@ -783,13 +801,12 @@ final class FileListViewController: NSViewController {
         }
         guard !breadcrumbURLs.isEmpty else { return }
 
-        let home = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL.path
         // 从右往左装箱：放不下的靠前层级收进省略号，保证当前层级永远可见。
         var visible: [URL] = []
         var used: CGFloat = 0
         for url in breadcrumbURLs.reversed() {
             let isLast = visible.isEmpty
-            let width = segmentWidth(for: url, home: home, emphasized: isLast)
+            let width = segmentWidth(for: url, emphasized: isLast)
             let extra = width + (visible.isEmpty ? 0 : 15)
             if !visible.isEmpty, used + extra > available { break }
             used += extra
@@ -806,7 +823,8 @@ final class FileListViewController: NSViewController {
 
         for (index, url) in visible.enumerated() {
             let isLast = index == visible.count - 1
-            let title = url.path == home ? "~" : (url.lastPathComponent.isEmpty ? "/" : url.lastPathComponent)
+            // 家目录直接显示文件夹名（与标签页 / 侧栏一致），不再缩成一个小「~」让人误以为被截断。
+            let title = url.lastPathComponent.isEmpty ? "/" : url.lastPathComponent
             let button = segmentButton(title: title, target: url, tooltip: url.path, emphasized: isLast)
             button.attributedTitle = NSAttributedString(string: title, attributes: [
                 .font: FGTheme.font(12, isLast ? .semibold : .regular),
@@ -817,8 +835,8 @@ final class FileListViewController: NSViewController {
         }
     }
 
-    private func segmentWidth(for url: URL, home: String, emphasized: Bool) -> CGFloat {
-        let title = url.path == home ? "~" : (url.lastPathComponent.isEmpty ? "/" : url.lastPathComponent)
+    private func segmentWidth(for url: URL, emphasized: Bool) -> CGFloat {
+        let title = url.lastPathComponent.isEmpty ? "/" : url.lastPathComponent
         let attributes: [NSAttributedString.Key: Any] = [.font: FGTheme.font(12, emphasized ? .semibold : .regular)]
         return (title as NSString).size(withAttributes: attributes).width + 10
     }
@@ -1278,6 +1296,9 @@ final class FileListViewController: NSViewController {
         default: break
         }
     }
+
+    func qaHoverAll(_ on: Bool) { table.qaHoverAll(on) }
+    func qaHoverDebug() -> String { table.qaHoverDebug() }
 
     private func updateEmptyState() {
         emptyView.isHidden = !visibleItems.isEmpty

@@ -147,8 +147,13 @@ final class FileListView: NSView {
 
     func reloadData(items: [FileItem]) {
         self.items = items
-        rowViews.values.forEach { $0.removeFromSuperview() }
+        rowViews.values.forEach {
+            $0.resetForReuse()
+            $0.removeFromSuperview()
+        }
         rowViews.removeAll()
+        // 回收池跨目录复用：必须清掉上一轮的悬停态，否则换目录后会出现「幽灵高亮行」。
+        recycledRows.forEach { $0.resetForReuse() }
         selectedRowIndexes = IndexSet()
         offset = 0
         wheelTarget = 0
@@ -343,6 +348,8 @@ final class FileListView: NSView {
 
         for key in rowViews.keys where key < first || key > last {
             if let row = rowViews.removeValue(forKey: key) {
+                // 行被移出可视区时系统不会再发 mouseExited；这里主动复位悬停/选中态再入池。
+                row.resetForReuse()
                 row.removeFromSuperview()
                 recycledRows.append(row)
             }
@@ -356,6 +363,7 @@ final class FileListView: NSView {
             let row: FileRowView
             if let reused = recycledRows.popLast() {
                 row = reused
+                row.resetForReuse()
                 row.update(item: items[index], compact: compactRows)
                 row.accentColor = accentColor
             } else {
@@ -382,6 +390,22 @@ final class FileListView: NSView {
     func qaScroll(by delta: CGFloat) {
         if glideTarget != nil { stopGlide() }
         applyPreciseScroll(delta: delta)
+    }
+
+    /// 自检用：把当前可见行全部标记为悬停（模拟鼠标扫过每一行），随后切目录验证不会残留。
+    func qaHoverAll(_ on: Bool) {
+        rowViews.values.forEach { $0.qaSetHover(on) }
+    }
+
+    /// 自检用：返回「悬停中 / 带背景色」的可见行数量，正常该为 0。
+    func qaHoverDebug() -> String {
+        var hover = 0
+        var tinted = 0
+        for row in rowViews.values {
+            if row.qaHovering { hover += 1 }
+            if row.qaHasBackground { tinted += 1 }
+        }
+        return "rows=\(rowViews.count) hover=\(hover) tinted=\(tinted)"
     }
 
     // MARK: - Interaction
@@ -1049,6 +1073,27 @@ final class FileRowView: NSView {
         hovering = false
         updateBackground()
         onHover?(false)
+    }
+
+    func qaSetHover(_ on: Bool) {
+        hovering = on
+        updateBackground()
+    }
+    var qaHovering: Bool { hovering }
+    var qaHasBackground: Bool {
+        (layer?.backgroundColor?.alpha ?? 0) > 0.001
+    }
+
+    /// 回收复用前把上一行留下的悬停 / 选中态彻底清掉（不做动画）。
+    func resetForReuse() {
+        hovering = false
+        selectionAnimationEnabled = false
+        if isSelected {
+            isSelected = false
+        } else {
+            updateBackground()
+        }
+        selectionAnimationEnabled = true
     }
 
     private func updateBackground() {

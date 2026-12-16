@@ -8,7 +8,7 @@
 
 <p>
   <img alt="platform" src="https://img.shields.io/badge/platform-macOS%2014%2B-lightgrey">
-  <img alt="version" src="https://img.shields.io/badge/version-1.0.11-blue">
+  <img alt="version" src="https://img.shields.io/badge/version-1.0.12-blue">
   <img alt="license" src="https://img.shields.io/badge/license-MIT-brightgreen">
 </p>
 
@@ -88,7 +88,7 @@ FileGent 把这件事收进一个窗口：左右窗格并排、每个窗格独�
 
 ## 下载
 
-到 [Releases](https://github.com/baikaylyn/filegent/releases/latest) 下载 `FileGent-1.0.11.dmg`，打开后把 `FileGent.app` 拖进「应用程序」。
+到 [Releases](https://github.com/baikaylyn/filegent/releases/latest) 下载 `FileGent-1.0.12.dmg`，打开后把 `FileGent.app` 拖进「应用程序」。
 
 首次打开可能被 Gatekeeper 拦一下：右键 App →「打开」，或到「系统设置 → 隐私与安全性」里点「仍要打开」。
 
@@ -102,7 +102,7 @@ FileGent 把这件事收进一个窗口：左右窗格并排、每个窗格独�
 ./make-dmg.sh       # 生成 build/FileGent-<version>.dmg
 ```
 
-- 当前版本 **1.0.11（build 23）**
+- 当前版本 **1.0.12（build 24）**
 - 签名：ad-hoc（`codesign -s -`），未做 Apple 公证
 - 构建产物 `build/`、`FileGent.app`、`*.dmg` 已在 `.gitignore` 中排除
 

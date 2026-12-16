@@ -257,6 +257,24 @@ final class MainSplitViewController: NSSplitViewController, NSMenuItemValidation
                 self?.qaNavBench(seconds: seconds)
             }
         }
+        if ProcessInfo.processInfo.arguments.contains("--qa-hover-leak") {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                guard let self else { return }
+                let list = self.activeList
+                list.qaHoverAll(true)
+                let before = list.qaHoverDebug()
+                let back = list.currentURL
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                    list.show(directory: URL(fileURLWithPath: "/tmp/FileGent-README-Demo", isDirectory: true))
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                        list.show(directory: back)
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+                            NSLog("[FGQA] hover-leak before=%@ after=%@", before, list.qaHoverDebug())
+                        }
+                    }
+                }
+            }
+        }
         if let raw = ProcessInfo.processInfo.arguments.first(where: { $0.hasPrefix("--qa-pane-active=") }),
            let index = Int(raw.replacingOccurrences(of: "--qa-pane-active=", with: "")) {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in

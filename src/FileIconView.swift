@@ -91,8 +91,12 @@ final class FileIconView: NSView {
 
     func reloadData(items: [FileItem]) {
         self.items = items
-        cellViews.values.forEach { $0.removeFromSuperview() }
+        cellViews.values.forEach {
+            $0.resetForReuse()
+            $0.removeFromSuperview()
+        }
         cellViews.removeAll()
+        recycledCells.forEach { $0.resetForReuse() }
         selectedRowIndexes = IndexSet()
         offset = 0
         wheelTarget = 0
@@ -252,6 +256,8 @@ final class FileIconView: NSView {
 
         for key in cellViews.keys where key < first || key > last {
             if let cell = cellViews.removeValue(forKey: key) {
+                // 离开可视区不会再收到 mouseExited：先清掉悬停 / 选中 / 缩放阴影再入池。
+                cell.resetForReuse()
                 cell.removeFromSuperview()
                 recycledCells.append(cell)
             }
@@ -265,6 +271,7 @@ final class FileIconView: NSView {
             let cell: FileIconCellView
             if let reused = recycledCells.popLast() {
                 cell = reused
+                cell.resetForReuse()
                 cell.update(item: items[index])
             } else {
                 cell = FileIconCellView(item: items[index])
@@ -772,6 +779,18 @@ final class FileIconCellView: NSView {
 
     override func mouseEntered(with event: NSEvent) { hovering = true; updateBackground() }
     override func mouseExited(with event: NSEvent) { hovering = false; updateBackground() }
+
+    /// 回收复用前清掉上一格的悬停底色、放大与投影（不做动画）。
+    func resetForReuse() {
+        hovering = false
+        selectionAnimationEnabled = false
+        if isSelected {
+            isSelected = false
+        } else {
+            updateBackground()
+        }
+        selectionAnimationEnabled = true
+    }
 
     private func updateLift() {
         let scale: CGFloat = (hovering && !isSelected) ? 1.035 : 1.0

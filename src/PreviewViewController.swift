@@ -120,6 +120,9 @@ final class PreviewViewController: NSViewController {
 
     private func buildContentHost() {
         contentHost.translatesAutoresizingMaskIntoConstraints = false
+        contentHost.wantsLayer = true
+        // 窗口很矮时卡片内容会高过可用区，必须裁掉，不能画到下方「文件中转站」上。
+        contentHost.layer?.masksToBounds = true
         view.addSubview(contentHost)
         NSLayoutConstraint.activate([
             contentHost.topAnchor.constraint(equalTo: view.topAnchor, constant: 92),
