@@ -8,7 +8,7 @@
 
 <p>
   <img alt="platform" src="https://img.shields.io/badge/platform-macOS%2014%2B-lightgrey">
-  <img alt="version" src="https://img.shields.io/badge/version-1.0.10-blue">
+  <img alt="version" src="https://img.shields.io/badge/version-1.0.11-blue">
   <img alt="license" src="https://img.shields.io/badge/license-MIT-brightgreen">
 </p>
 
@@ -29,6 +29,11 @@ FileGent 把这件事收进一个窗口：左右窗格并排、每个窗格独�
 > 实机截图：左侧多窗格与标签页，中间文件列表，右侧检查器与文件中转站。
 
 ## 功能
+
+**丝滑与动效**
+- 列目录改为后台扫描 + 过期结果丢弃，切换大目录不再卡住主线程
+- 图标与 Quick Look 缩略图统一缓存；列表 / 图标视图滚动 120Hz 逐帧跟手，触控板 1:1 精确滚动，越过边界带橡皮筋回弹
+- 目录前进 / 后退、标签切换、视图切换与窗格激活带方向感的原生过渡；所有窗口出场淡入；尊重「减弱动态效果」
 
 **窗格与标签**
 - 单窗格、双窗格、三窗格（三列）、四窗格（2×2 井字），`⌃1` / `⌃2` / `⌃3` / `⌃4` 一键切换
@@ -83,7 +88,7 @@ FileGent 把这件事收进一个窗口：左右窗格并排、每个窗格独�
 
 ## 下载
 
-到 [Releases](https://github.com/baikaylyn/filegent/releases/latest) 下载 `FileGent-1.0.10.dmg`，打开后把 `FileGent.app` 拖进「应用程序」。
+到 [Releases](https://github.com/baikaylyn/filegent/releases/latest) 下载 `FileGent-1.0.11.dmg`，打开后把 `FileGent.app` 拖进「应用程序」。
 
 首次打开可能被 Gatekeeper 拦一下：右键 App →「打开」，或到「系统设置 → 隐私与安全性」里点「仍要打开」。
 
@@ -97,7 +102,7 @@ FileGent 把这件事收进一个窗口：左右窗格并排、每个窗格独�
 ./make-dmg.sh       # 生成 build/FileGent-<version>.dmg
 ```
 
-- 当前版本 **1.0.10（build 22）**
+- 当前版本 **1.0.11（build 23）**
 - 签名：ad-hoc（`codesign -s -`），未做 Apple 公证
 - 构建产物 `build/`、`FileGent.app`、`*.dmg` 已在 `.gitignore` 中排除
 

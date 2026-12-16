@@ -1,4 +1,5 @@
 import AppKit
+import QuartzCore
 import QuickLookThumbnailing
 
 /// 图标视图：自绘网格，沿用与列表相同的选择 / 剪贴板 / 键盘行为。
@@ -11,8 +12,13 @@ final class FileIconView: NSView {
     private var recycledCells: [FileIconCellView] = []
     private(set) var items: [FileItem] = []
     private var offset: CGFloat = 0
-    private var scrollTarget: CGFloat = 0
-    private var scrollTimer: Timer?
+    /// 普通滚轮的落点；触控板精确滚动直接 1:1 跟手。
+    private var wheelTarget: CGFloat = 0
+    private var glideTarget: CGFloat?
+    private var glideRate: Double = 17
+    private var displayLink: CADisplayLink?
+    private var lastTickTime: CFTimeInterval = 0
+    private let maxOverscroll: CGFloat = 56
     /// 底部 6% 渐隐，最后一行不会硬切在边上；露出的是窗格自己的极光底。
     private let bottomFade = CAGradientLayer()
     private var bandView: NSView?
@@ -89,9 +95,8 @@ final class FileIconView: NSView {
         cellViews.removeAll()
         selectedRowIndexes = IndexSet()
         offset = 0
-        scrollTarget = 0
-        scrollTimer?.invalidate()
-        scrollTimer = nil
+        wheelTarget = 0
+        stopGlide()
         needsLayout = true
         updateSelectionAppearance()
     }
@@ -110,6 +115,7 @@ final class FileIconView: NSView {
 
     func scrollRowToVisible(_ row: Int) {
         guard row >= 0 else { return }
+        stopGlide()
         let gridRow = row / columnCount
         let top = CGFloat(gridRow) * Self.cellHeight
         if top < offset {
@@ -118,7 +124,7 @@ final class FileIconView: NSView {
             offset = top + Self.cellHeight - bounds.height
         }
         clampOffset()
-        scrollTarget = offset
+        wheelTarget = offset
         needsLayout = true
     }
 
@@ -134,42 +140,101 @@ final class FileIconView: NSView {
                                 y: CGFloat(row) * Self.cellHeight - offset,
                                 width: Self.cellWidth, height: Self.cellHeight)
         }
-        clampOffset()
+        if glideTarget == nil && !isOverscrolled { clampOffset() }
         if bandOrigin != nil { updateMarqueeSelection() }
     }
 
     override func scrollWheel(with event: NSEvent) {
         if abs(event.scrollingDeltaX) > abs(event.scrollingDeltaY) { return }
-        let delta = event.hasPreciseScrollingDeltas ? event.scrollingDeltaY : event.scrollingDeltaY * 10
-        scrollTarget = min(max(0, scrollTarget - delta), maximumOffset)
-        startScrollAnimation()
+        let raw = event.scrollingDeltaY
+        let phaseEnded = event.phase == .ended || event.phase == .cancelled
+            || event.momentumPhase == .ended || event.momentumPhase == .cancelled
+        guard raw != 0 || phaseEnded else { return }
+        if event.hasPreciseScrollingDeltas {
+            if glideTarget != nil { stopGlide() }
+            applyPreciseScroll(delta: raw)
+            if phaseEnded && isOverscrolled {
+                startGlide(to: min(max(offset, 0), maximumOffset), rate: 20)
+            }
+        } else {
+            let delta = raw * 10
+            let maxOff = maximumOffset
+            let base = min(max(glideTarget ?? offset, 0), maxOff)
+            wheelTarget = min(max(0, base - delta), maxOff)
+            startGlide(to: wheelTarget, rate: 17)
+        }
     }
 
     private var maximumOffset: CGFloat {
         max(0, CGFloat(rowCount) * Self.cellHeight - bounds.height)
     }
 
-    private func startScrollAnimation() {
-        guard scrollTimer == nil else { return }
-        let timer = Timer(timeInterval: 1.0 / 120.0, repeats: true) { [weak self] _ in
-            guard let self else { return }
-            let distance = self.scrollTarget - self.offset
-            if abs(distance) < 0.6 {
-                self.offset = self.scrollTarget
-                self.scrollTimer?.invalidate()
-                self.scrollTimer = nil
+    private var isOverscrolled: Bool { offset < 0 || offset > maximumOffset }
+
+    private func applyPreciseScroll(delta: CGFloat) {
+        let maxOff = maximumOffset
+        let proposed = offset - delta
+        if proposed < 0 {
+            if offset <= 0 {
+                // 已在顶部弹性区：delta > 0 继续往外拉（阻尼 0.35），delta < 0 往回带
+                let over: CGFloat = delta > 0
+                    ? min(maxOverscroll, -offset + delta * 0.35)
+                    : max(0, -offset + delta)
+                offset = -over
             } else {
-                self.offset += distance * 0.20
+                offset = 0
             }
-            self.clampOffset()
-            self.needsLayout = true
+        } else if proposed > maxOff {
+            if offset >= maxOff {
+                // 已在底部弹性区：delta < 0 继续往外拉，delta > 0 往回带
+                let over: CGFloat = delta < 0
+                    ? min(maxOverscroll, (offset - maxOff) + (-delta) * 0.35)
+                    : max(0, (offset - maxOff) - delta)
+                offset = maxOff + over
+            } else {
+                offset = maxOff
+            }
+        } else {
+            offset = proposed
         }
-        RunLoop.main.add(timer, forMode: .common)
-        scrollTimer = timer
+        wheelTarget = min(max(offset, 0), maxOff)
+        needsLayout = true
+    }
+
+    private func startGlide(to target: CGFloat, rate: Double) {
+        glideRate = rate
+        glideTarget = target
+        if displayLink == nil {
+            let link = self.displayLink(target: self, selector: #selector(displayTick(_:)))
+            link.add(to: .main, forMode: .common)
+            displayLink = link
+            lastTickTime = 0
+        }
+    }
+
+    private func stopGlide() {
+        glideTarget = nil
+        displayLink?.invalidate()
+        displayLink = nil
+    }
+
+    @objc private func displayTick(_ link: CADisplayLink) {
+        guard let target = glideTarget else { stopGlide(); return }
+        let now = link.timestamp
+        let dt: Double = lastTickTime == 0 ? 1.0 / 60.0 : min(max(now - lastTickTime, 1.0 / 240.0), 1.0 / 30.0)
+        lastTickTime = now
+        let distance = target - offset
+        if abs(distance) < 0.35 {
+            offset = target
+            stopGlide()
+        } else {
+            offset += distance * CGFloat(1 - exp(-dt * glideRate))
+        }
+        needsLayout = true
     }
 
     deinit {
-        scrollTimer?.invalidate()
+        displayLink?.invalidate()
     }
 
     private func syncVisibleCells() {
@@ -205,15 +270,19 @@ final class FileIconView: NSView {
                 cell = FileIconCellView(item: items[index])
             }
             cell.accentColor = accentColor
+            let selected = selectedRowIndexes.contains(index)
+            if cell.isSelected != selected {
+                cell.selectionAnimationEnabled = false
+                cell.isSelected = selected
+            }
             cellViews[index] = cell
             addSubview(cell)
         }
-        updateSelectionAppearance()
     }
 
     private func clampOffset() {
         offset = min(max(0, offset), maximumOffset)
-        scrollTarget = min(max(0, scrollTarget), maximumOffset)
+        wheelTarget = min(max(0, wheelTarget), maximumOffset)
     }
 
     override func resetCursorRects() {
@@ -379,8 +448,8 @@ final class FileIconView: NSView {
                 delta = max(3, (point.y - (self.bounds.height - edge)) / 3)
             }
             if delta != 0 {
-                self.scrollTarget = min(max(0, self.scrollTarget + delta), self.maximumOffset)
-                if self.scrollTimer == nil { self.startScrollAnimation() }
+                self.wheelTarget = min(max(0, self.wheelTarget + delta), self.maximumOffset)
+                self.startGlide(to: self.wheelTarget, rate: 14)
             }
             self.updateMarqueeSelection()
         }
@@ -661,7 +730,8 @@ final class FileIconCellView: NSView {
             return
         }
         if item.isPackage {
-            icon.image = FGTheme.paddedIcon(NSWorkspace.shared.icon(forFile: item.url.path), size: 52, inset: 7)
+            icon.image = FGIconCache.shared.paddedFileIcon(for: item.url, size: 52, inset: 7)
+            icon.contentTintColor = nil
             return
         }
         let symbol: String
@@ -673,23 +743,20 @@ final class FileIconCellView: NSView {
         case item.isPDF: symbol = "doc.richtext.fill"; tint = FGTheme.filePDF
         case item.isText: symbol = "doc.text.fill"; tint = FGTheme.textDim
         default:
-            icon.image = FGTheme.paddedIcon(NSWorkspace.shared.icon(forFile: item.url.path), size: 52, inset: 7)
+            icon.image = FGIconCache.shared.paddedFileIcon(for: item.url, size: 52, inset: 7)
+            icon.contentTintColor = nil
             return
         }
         icon.image = FGTheme.symbol(symbol, size: 40)
         icon.contentTintColor = tint
 
         if item.isImage || item.isVideo {
-            let request = QLThumbnailGenerator.Request(fileAt: item.url, size: NSSize(width: 104, height: 104),
-                                                       scale: 2, representationTypes: .thumbnail)
             let requestedURL = item.url
-            QLThumbnailGenerator.shared.generateBestRepresentation(for: request) { [weak self] representation, _ in
-                guard let self, let image = representation?.nsImage else { return }
-                DispatchQueue.main.async {
-                    guard self.item?.url == requestedURL else { return }
-                    self.icon.image = FGTheme.paddedIcon(image, size: 52, inset: 5)
-                    self.icon.contentTintColor = nil
-                }
+            FGIconCache.shared.thumbnail(for: requestedURL, requestPointSize: 104,
+                                         pointSize: 52, inset: 5) { [weak self] image in
+                guard let self, let image, self.item?.url == requestedURL else { return }
+                self.icon.image = image
+                self.icon.contentTintColor = nil
             }
         }
     }

@@ -1,4 +1,5 @@
 import AppKit
+import QuartzCore
 import QuickLookThumbnailing
 
 let fgPaneSourceType = NSPasteboard.PasteboardType("com.wilkins.filegent.pane-source")
@@ -55,9 +56,14 @@ final class FileListView: NSView {
     private var recycledRows: [FileRowView] = []
     private(set) var items: [FileItem] = []
     private var offset: CGFloat = 0
-    /// 滚轮只改目标值，真正的位移用 120Hz 缓动追过去：手感像有阻尼，不是一格一格跳。
-    private var scrollTarget: CGFloat = 0
-    private var scrollTimer: Timer?
+    /// 鼠标滚轮（非精确滚动）的落点；触控板精确滚动直接 1:1 跟手，不走缓动。
+    private var wheelTarget: CGFloat = 0
+    /// 非 nil 时由屏幕刷新同步的 CADisplayLink 把 offset 平滑推向这个值（滚轮缓动 / 越界回弹）。
+    private var glideTarget: CGFloat?
+    private var displayLink: CADisplayLink?
+    private var lastTickTime: CFTimeInterval = 0
+    /// 触控板拉过边界时的弹性最大位移。
+    private let maxOverscroll: CGFloat = 56
     private var indicatorTimer: Timer?
     /// 底部 6% 渐隐，最后一行不会硬切在边上；露出的是窗格自己的极光底。
     private let bottomFade = CAGradientLayer()
@@ -145,9 +151,8 @@ final class FileListView: NSView {
         rowViews.removeAll()
         selectedRowIndexes = IndexSet()
         offset = 0
-        scrollTarget = 0
-        scrollTimer?.invalidate()
-        scrollTimer = nil
+        wheelTarget = 0
+        stopGlide()
         needsLayout = true
         updateSelectionAppearance()
     }
@@ -166,6 +171,7 @@ final class FileListView: NSView {
 
     func scrollRowToVisible(_ row: Int) {
         guard items.indices.contains(row) else { return }
+        stopGlide()
         let top = CGFloat(row) * Self.rowHeight
         if top < offset {
             offset = top
@@ -173,7 +179,7 @@ final class FileListView: NSView {
             offset = top + Self.rowHeight - bounds.height
         }
         clampOffset()
-        scrollTarget = offset
+        wheelTarget = offset
         needsLayout = true
     }
 
@@ -195,19 +201,111 @@ final class FileListView: NSView {
         if trackable {
             let ratio = bounds.height / contentHeight
             let height = max(34, bounds.height * ratio)
-            let progress = offset / max(contentHeight - bounds.height, 1)
+            let progress = min(max(offset, 0), contentHeight - bounds.height) / max(contentHeight - bounds.height, 1)
             let y = progress * (bounds.height - height)
             indicator.frame = NSRect(x: bounds.width - 6, y: y, width: 4, height: height)
             addSubview(indicator, positioned: .above, relativeTo: nil)
         }
+        // 窗口变大后内容可能不够高了：空闲时把偏移收回合法范围（弹性回弹期间不动）。
+        if glideTarget == nil && !isOverscrolled { clampOffset() }
         if bandOrigin != nil { updateMarqueeSelection() }
     }
 
     override func scrollWheel(with event: NSEvent) {
-        let delta = event.hasPreciseScrollingDeltas ? event.scrollingDeltaY : event.scrollingDeltaY * 10
-        scrollTarget = min(max(0, scrollTarget - delta), maximumOffset)
+        let raw = event.scrollingDeltaY
+        let phaseEnded = event.phase == .ended || event.phase == .cancelled
+            || event.momentumPhase == .ended || event.momentumPhase == .cancelled
+        guard raw != 0 || phaseEnded else { return }
         revealIndicator()
-        startScrollAnimation()
+
+        if event.hasPreciseScrollingDeltas {
+            // 触控板 / 妙控鼠标：完全 1:1 跟手。之前这里把每次输入再套一层指数缓动，
+            // 输入越密 lag 越明显，滚动像在水里——现在直接跟手，只保留边界橡皮筋回弹。
+            if glideTarget != nil { stopGlide() }
+            applyPreciseScroll(delta: raw)
+            if phaseEnded && isOverscrolled {
+                startGlide(to: min(max(offset, 0), maximumOffset), rate: 20)
+            }
+        } else {
+            // 普通滚轮：一格一格跳太生硬，用屏幕刷新同步的缓动追到落点。
+            let delta = raw * 10
+            let maxOff = maximumOffset
+            let base = min(max(glideTarget ?? offset, 0), maxOff)
+            wheelTarget = min(max(0, base - delta), maxOff)
+            startGlide(to: wheelTarget, rate: 17)
+        }
+    }
+
+    private var isOverscrolled: Bool { offset < 0 || offset > maximumOffset }
+
+    /// 精确滚动：滚到边界后继续拉会按 0.35 阻尼跟出一小段，松手再弹回去，和 NSScrollView 手感一致。
+    private func applyPreciseScroll(delta: CGFloat) {
+        let maxOff = maximumOffset
+        let proposed = offset - delta
+        if proposed < 0 {
+            if offset <= 0 {
+                // 已在顶部弹性区：delta > 0 继续往外拉（阻尼 0.35），delta < 0 往回带
+                let over: CGFloat = delta > 0
+                    ? min(maxOverscroll, -offset + delta * 0.35)
+                    : max(0, -offset + delta)
+                offset = -over
+            } else {
+                offset = 0
+            }
+        } else if proposed > maxOff {
+            if offset >= maxOff {
+                // 已在底部弹性区：delta < 0 继续往外拉，delta > 0 往回带
+                let over: CGFloat = delta < 0
+                    ? min(maxOverscroll, (offset - maxOff) + (-delta) * 0.35)
+                    : max(0, (offset - maxOff) - delta)
+                offset = maxOff + over
+            } else {
+                offset = maxOff
+            }
+        } else {
+            offset = proposed
+        }
+        wheelTarget = min(max(offset, 0), maxOff)
+        needsLayout = true
+    }
+
+    private func startGlide(to target: CGFloat, rate: Double) {
+        glideRate = rate
+        glideTarget = target
+        if displayLink == nil { startDisplayLink() }
+    }
+
+    private var glideRate: Double = 17
+
+    private func startDisplayLink() {
+        if displayLink == nil {
+            let link = self.displayLink(target: self, selector: #selector(displayTick(_:)))
+            link.add(to: .main, forMode: .common)
+            displayLink = link
+        }
+        lastTickTime = 0
+        displayLink?.isPaused = false
+    }
+
+    private func stopGlide() {
+        glideTarget = nil
+        displayLink?.invalidate()
+        displayLink = nil
+    }
+
+    @objc private func displayTick(_ link: CADisplayLink) {
+        guard let target = glideTarget else { stopGlide(); return }
+        let now = link.timestamp
+        let dt: Double = lastTickTime == 0 ? 1.0 / 60.0 : min(max(now - lastTickTime, 1.0 / 240.0), 1.0 / 30.0)
+        lastTickTime = now
+        let distance = target - offset
+        if abs(distance) < 0.35 {
+            offset = target
+            stopGlide()
+        } else {
+            offset += distance * CGFloat(1 - exp(-dt * glideRate))
+        }
+        needsLayout = true
     }
 
     /// 滚动条平时隐身，滚动时浮出来，停手 1 秒后自己退场。
@@ -227,32 +325,9 @@ final class FileListView: NSView {
         max(0, CGFloat(items.count) * Self.rowHeight - bounds.height)
     }
 
-    private func scrollAnimationStep() {
-        let distance = scrollTarget - offset
-        if abs(distance) < 0.6 {
-            offset = scrollTarget
-            scrollTimer?.invalidate()
-            scrollTimer = nil
-        } else {
-            offset += distance * 0.20
-        }
-        clampOffset()
-        needsLayout = true
-    }
-
-    private func startScrollAnimation() {
-        guard scrollTimer == nil else { return }
-        let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
-            self?.scrollAnimationStep()
-        }
-        // .common：滚动条拖拽、菜单跟踪期间也继续走，不会卡住。
-        RunLoop.main.add(timer, forMode: .common)
-        scrollTimer = timer
-    }
-
     deinit {
         NotificationCenter.default.removeObserver(self)
-        scrollTimer?.invalidate()
+        displayLink?.invalidate()
         indicatorTimer?.invalidate()
     }
 
@@ -287,15 +362,26 @@ final class FileListView: NSView {
                 row = FileRowView(item: items[index], compact: compactRows)
                 row.accentColor = accentColor
             }
+            // 新进可视区的行直接带上选中态：不再每帧全量扫一遍所有行。
+            let selected = selectedRowIndexes.contains(index)
+            if row.isSelected != selected {
+                row.selectionAnimationEnabled = false
+                row.isSelected = selected
+            }
             rowViews[index] = row
             addSubview(row)
         }
-        updateSelectionAppearance()
     }
 
     private func clampOffset() {
         offset = min(max(0, offset), maximumOffset)
-        scrollTarget = min(max(0, scrollTarget), maximumOffset)
+        wheelTarget = min(max(0, wheelTarget), maximumOffset)
+    }
+
+    /// 自检用：模拟一次触控板精确滚动（不经过真实 NSEvent 路由）。
+    func qaScroll(by delta: CGFloat) {
+        if glideTarget != nil { stopGlide() }
+        applyPreciseScroll(delta: delta)
     }
 
     // MARK: - Interaction
@@ -469,9 +555,9 @@ final class FileListView: NSView {
                 delta = max(3, (point.y - (self.bounds.height - edge)) / 3)
             }
             if delta != 0 {
-                self.scrollTarget = min(max(0, self.scrollTarget + delta), self.maximumOffset)
+                self.wheelTarget = min(max(0, self.wheelTarget + delta), self.maximumOffset)
                 self.revealIndicator()
-                self.startScrollAnimation()
+                self.startGlide(to: self.wheelTarget, rate: 14)
             }
             self.updateMarqueeSelection()
         }
@@ -890,7 +976,8 @@ final class FileRowView: NSView {
             return
         }
         if item.isPackage {
-            icon.image = FGTheme.paddedIcon(NSWorkspace.shared.icon(forFile: item.url.path), size: 21, inset: 3)
+            icon.image = FGIconCache.shared.paddedFileIcon(for: item.url, size: 21, inset: 3)
+            icon.contentTintColor = nil
             return
         }
 
@@ -913,35 +1000,27 @@ final class FileRowView: NSView {
                 tint = FGTheme.textDim
                 break
             }
-            icon.image = FGTheme.paddedIcon(NSWorkspace.shared.icon(forFile: item.url.path), size: 21, inset: 3)
+            icon.image = FGIconCache.shared.paddedFileIcon(for: item.url, size: 21, inset: 3)
+            icon.contentTintColor = nil
             return
         }
         icon.image = FGTheme.symbol(symbol, size: 18)
         icon.contentTintColor = tint
 
         if !item.isRemote && (item.isImage || item.isVideo) {
-            let request = QLThumbnailGenerator.Request(fileAt: item.url, size: NSSize(width: 42, height: 42),
-                                                       scale: 2, representationTypes: .thumbnail)
             let requestedURL = item.url
-            QLThumbnailGenerator.shared.generateBestRepresentation(for: request) { [weak self] representation, _ in
-                guard let self, let image = representation?.nsImage else { return }
-                DispatchQueue.main.async {
-                    guard self.item?.url == requestedURL else { return }
-                    self.icon.image = FGTheme.paddedIcon(image, size: 21, inset: 2)
-                    self.icon.contentTintColor = nil
-                }
+            FGIconCache.shared.thumbnail(for: requestedURL, requestPointSize: 42,
+                                         pointSize: 21, inset: 2) { [weak self] image in
+                guard let self, let image, self.item?.url == requestedURL else { return }
+                self.icon.image = image
+                self.icon.contentTintColor = nil
             }
         }
     }
 
     override func layout() {
         super.layout()
-        updateShadowPath()
-    }
-
-    private func updateShadowPath() {
-        layer?.shadowPath = CGPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5),
-                                   cornerWidth: 9, cornerHeight: 9, transform: nil)
+        // 行本身不投影（阴影只挂在左侧细条上），以前这里每帧给每行建一条 CGPath，纯白白烧 CPU。
     }
 
     /// 后台算完某个文件夹后，只刷新路径对得上的那一行。

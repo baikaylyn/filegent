@@ -209,6 +209,7 @@ final class BrowserPaneHostViewController: NSViewController {
 
     func setPanes(_ panes: [FileListViewController]) {
         loadViewIfNeeded()
+        let previous = Set(self.panes.map { ObjectIdentifier($0) })
         self.panes = panes
         activeIndex = min(activeIndex, max(0, panes.count - 1))
         // 每个窗格一种颜色，多窗格时才分得清谁是谁。
@@ -217,6 +218,12 @@ final class BrowserPaneHostViewController: NSViewController {
             pane.setShowHidden(showHiddenFiles)
         }
         rebuild()
+        // 新增出来的窗格淡入 + 轻微放大到位，像系统里新开的分栏。
+        for pane in panes where !previous.contains(ObjectIdentifier(pane)) {
+            guard !fgReduceMotion else { continue }
+            pane.view.alphaValue = 0
+            fgAnimateSpring(0.32) { pane.view.animator().alphaValue = 1 }
+        }
     }
 
     func setActiveIndex(_ index: Int) {

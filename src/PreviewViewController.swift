@@ -23,6 +23,8 @@ final class PreviewViewController: NSViewController {
     private var siblings: [FileItem] = []
     private var directory: URL?
     private var loadToken = 0
+    private var lastShowSignature = ""
+    private var lastShowTime: CFAbsoluteTime = 0
 
     var selectedURLs: [URL] { items.map(\.url) }
 
@@ -136,6 +138,7 @@ final class PreviewViewController: NSViewController {
     }
 
     func clear() {
+        lastShowSignature = ""
         items = []
         siblings = []
         iconView.image = nil
@@ -147,6 +150,15 @@ final class PreviewViewController: NSViewController {
     }
 
     func show(selection: [FileItem], siblings: [FileItem], directory: URL) {
+        // 同一次点击可能从「激活窗格」和「选区变化」两路各通知一次：
+        // 80ms 内完全相同的选区直接跳过重建，避免检查器无谓地闪一下。
+        let now = CFAbsoluteTimeGetCurrent()
+        let signature = directory.standardizedFileURL.path + "|"
+            + selection.map { "\($0.url.path):\($0.size):\($0.modified?.timeIntervalSince1970 ?? 0)" }.joined(separator: "\n")
+        if signature == lastShowSignature && now - lastShowTime < 0.08 { return }
+        lastShowSignature = signature
+        lastShowTime = now
+
         self.items = selection
         self.siblings = siblings
         self.directory = directory
@@ -162,7 +174,7 @@ final class PreviewViewController: NSViewController {
             iconView.image = FGTheme.symbol("folder.fill", size: 40)
             iconView.contentTintColor = FGTheme.accent
         } else {
-            iconView.image = NSWorkspace.shared.icon(forFile: first.url.path)
+            iconView.image = FGIconCache.shared.rawFileIcon(for: first.url)
             iconView.contentTintColor = nil
         }
 
@@ -218,7 +230,7 @@ final class PreviewViewController: NSViewController {
         }
         NSLayoutConstraint.activate(constraints)
         newView.alphaValue = 0
-        fgAnimate(0.26) { newView.animator().alphaValue = 1 }
+        fgAnimate(0.18) { newView.animator().alphaValue = 1 }
     }
 
     /// 把中转站里的项目复制 / 移动到当前检查器对应的目录。
@@ -592,7 +604,7 @@ final class PreviewViewController: NSViewController {
             row.orientation = .horizontal
             row.spacing = 8
             let icon = NSImageView()
-            icon.image = NSWorkspace.shared.icon(forFile: item.url.path)
+            icon.image = FGIconCache.shared.rawFileIcon(for: item.url)
             icon.translatesAutoresizingMaskIntoConstraints = false
             icon.widthAnchor.constraint(equalToConstant: 18).isActive = true
             icon.heightAnchor.constraint(equalToConstant: 18).isActive = true
@@ -787,24 +799,33 @@ final class PreviewViewController: NSViewController {
     }
 
     private func showPDF(_ item: FileItem) {
-        guard let document = PDFDocument(url: item.url) else {
-            showGeneric(item)
-            return
-        }
-        let pdf = PDFView()
-        pdf.translatesAutoresizingMaskIntoConstraints = false
-        pdf.document = document
-        pdf.autoScales = true
-        pdf.displayMode = .singlePageContinuous
-        pdf.displaysPageBreaks = false
-        pdf.backgroundColor = FGTheme.bgLift.withAlphaComponent(0.5)
-        pdf.wantsLayer = true
-        pdf.layer?.cornerRadius = 10
-        pdf.layer?.masksToBounds = true
-        replaceContent(with: pdf)
+        let token = loadToken
+        let url = item.url
+        // PDFDocument 解析大文件可能要几十毫秒：放到后台队列，别在方向键切换时卡主线程。
+        DispatchQueue.global(qos: .userInitiated).async {
+            let document = PDFDocument(url: url)
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.loadToken == token else { return }
+                guard let document else {
+                    self.showGeneric(item)
+                    return
+                }
+                let pdf = PDFView()
+                pdf.translatesAutoresizingMaskIntoConstraints = false
+                pdf.document = document
+                pdf.autoScales = true
+                pdf.displayMode = .singlePageContinuous
+                pdf.displaysPageBreaks = false
+                pdf.backgroundColor = FGTheme.bgLift.withAlphaComponent(0.5)
+                pdf.wantsLayer = true
+                pdf.layer?.cornerRadius = 10
+                pdf.layer?.masksToBounds = true
+                self.replaceContent(with: pdf)
 
-        let pageCount = document.pageCount
-        metaLabel.stringValue = metaText(for: item) + " · \(pageCount) 页"
+                let pageCount = document.pageCount
+                self.metaLabel.stringValue = self.metaText(for: item) + " · \(pageCount) 页"
+            }
+        }
     }
 
     private func showText(_ item: FileItem) {
@@ -926,6 +947,8 @@ final class FGImagePreview: NSView {
     private var autoFit = true
     private var lastFitSize = CGSize.zero
     private var loadToken = 0
+    private var lastShowSignature = ""
+    private var lastShowTime: CFAbsoluteTime = 0
 
     init() {
         super.init(frame: .zero)

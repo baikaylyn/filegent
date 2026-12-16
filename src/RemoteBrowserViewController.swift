@@ -600,8 +600,9 @@ final class RemoteBrowserViewController: NSViewController {
                                                  remoteLoader: loader)
         controller.onClose = { [weak self] in self?.playerWindow = nil }
         playerWindow = controller
+        controller.window?.alphaValue = 0
         controller.showWindow(nil)
-        controller.window?.makeKeyAndOrderFront(nil)
+        fgPresentWindow(controller.window)
     }
 
     private func previewRemote(_ entry: RemoteEntry) {
@@ -618,8 +619,9 @@ final class RemoteBrowserViewController: NSViewController {
     private func openPreview(_ url: URL, title: String) {
         let controller = RemotePreviewWindowController(item: FileItem(url: url), title: title)
         previewWindow = controller
+        controller.window?.alphaValue = 0
         controller.showWindow(nil)
-        controller.window?.makeKeyAndOrderFront(nil)
+        fgPresentWindow(controller.window)
     }
 
     private func cacheURL(for entry: RemoteEntry) -> URL {

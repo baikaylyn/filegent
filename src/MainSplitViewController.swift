@@ -154,15 +154,17 @@ final class MainSplitViewController: NSSplitViewController, NSMenuItemValidation
             default: activeList.setViewMode(.list)
             }
         }
+        // 目录现在是后台异步加载：自检参数等首次加载完成后再选，避免落在空列表上。
+        let initialList = activeList
         if ProcessInfo.processInfo.arguments.contains("--select-all") {
-            activeList.selectAllForQA()
+            initialList.whenLoaded { [weak initialList] in initialList?.selectAllForQA() }
         }
         if ProcessInfo.processInfo.arguments.contains("--select-first") {
-            activeList.selectRow(0)
+            initialList.whenLoaded { [weak initialList] in initialList?.selectRow(0) }
         }
         if let raw = ProcessInfo.processInfo.arguments.first(where: { $0.hasPrefix("--select=") }),
            let index = Int(raw.replacingOccurrences(of: "--select=", with: "")) {
-            activeList.selectRow(index)
+            initialList.whenLoaded { [weak initialList] in initialList?.selectRow(index) }
         }
         if let raw = ProcessInfo.processInfo.arguments.first(where: { $0.hasPrefix("--qa-search=") }) {
             let text = raw.replacingOccurrences(of: "--qa-search=", with: "")
@@ -184,7 +186,7 @@ final class MainSplitViewController: NSSplitViewController, NSMenuItemValidation
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in self?.activeList.qaUndo() }
         }
         if ProcessInfo.processInfo.arguments.contains("--qa-batch-rename") {
-            activeList.qaBatchRename()
+            initialList.whenLoaded { [weak initialList] in initialList?.qaBatchRename() }
         }
         if ProcessInfo.processInfo.arguments.contains("--qa-regex-rename") {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.activeList.qaRegexRename() }
@@ -221,7 +223,7 @@ final class MainSplitViewController: NSSplitViewController, NSMenuItemValidation
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in self?.activeList.qaQuickLookFirst() }
         }
         if ProcessInfo.processInfo.arguments.contains("--qa-copy-paste") {
-            activeList.qaCopyPasteFirst()
+            initialList.whenLoaded { [weak initialList] in initialList?.qaCopyPasteFirst() }
         }
         if let raw = ProcessInfo.processInfo.arguments.first(where: { $0.hasPrefix("--qa-pause-after=") }),
            let delay = Double(raw.replacingOccurrences(of: "--qa-pause-after=", with: "")) {
@@ -242,6 +244,18 @@ final class MainSplitViewController: NSSplitViewController, NSMenuItemValidation
             // 没给自检参数时，按偏好设置里的启动布局来（默认 1 栏，可设 2 / 4 栏或沿用上次）。
             let startup = PanePreferences.startupCount
             if startup != paneCount { setPaneCount(startup, persist: false) }
+        }
+        if let raw = ProcessInfo.processInfo.arguments.first(where: { $0.hasPrefix("--qa-scroll-bench=") }),
+           let seconds = Double(raw.replacingOccurrences(of: "--qa-scroll-bench=", with: "")) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+                self?.qaScrollBench(seconds: seconds)
+            }
+        }
+        if let raw = ProcessInfo.processInfo.arguments.first(where: { $0.hasPrefix("--qa-nav-bench=") }),
+           let seconds = Double(raw.replacingOccurrences(of: "--qa-nav-bench=", with: "")) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+                self?.qaNavBench(seconds: seconds)
+            }
         }
         if let raw = ProcessInfo.processInfo.arguments.first(where: { $0.hasPrefix("--qa-pane-active=") }),
            let index = Int(raw.replacingOccurrences(of: "--qa-pane-active=", with: "")) {
@@ -273,6 +287,50 @@ final class MainSplitViewController: NSSplitViewController, NSMenuItemValidation
         }
     }
 
+    // MARK: - 流畅度自检（隐藏参数）
+
+    /// 模拟触控板连续滚动，统计主线程相邻两帧的最大间隔（卡顿代理指标）。
+    private func qaScrollBench(seconds: Double) {
+        let list = activeList
+        var last = ProcessInfo.processInfo.systemUptime
+        var frames = 0
+        var maxGap = 0.0
+        let end = last + seconds
+        let timer = Timer(timeInterval: 1.0 / 120.0, repeats: true) { timer in
+            let now = ProcessInfo.processInfo.systemUptime
+            let gap = now - last
+            last = now
+            if frames > 2 { maxGap = max(maxGap, gap) }
+            frames += 1
+            list.qaScrollBy(26)
+            if now >= end {
+                timer.invalidate()
+                NSLog("[FGQA] scroll frames=%d maxGap=%.2fms avg=%.2fms", frames, maxGap * 1000, (seconds / Double(max(frames, 1))) * 1000)
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    /// 连续切目录，统计 show() 调用本身占主线程多久（现在应该只剩记账 + 拍快照的零头）。
+    private func qaNavBench(seconds: Double) {
+        let list = activeList
+        let dirs = ["/tmp/FileGent-README-Demo", "/tmp/fgbench/many", "/Applications", "/usr/bin"]
+        var index = 0
+        var maxSync = 0.0
+        let timer = Timer(timeInterval: 0.25, repeats: true) { timer in
+            let t0 = ProcessInfo.processInfo.systemUptime
+            list.show(directory: URL(fileURLWithPath: dirs[index % dirs.count], isDirectory: true))
+            let cost = (ProcessInfo.processInfo.systemUptime - t0) * 1000
+            maxSync = max(maxSync, cost)
+            index += 1
+            if Double(index) * 0.25 >= seconds {
+                timer.invalidate()
+                NSLog("[FGQA] nav switches=%d maxSyncShow=%.2fms", index, maxSync)
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
     // MARK: - Pane navigation
 
     private func history(for list: FileListViewController) -> PaneHistory {
@@ -285,20 +343,21 @@ final class MainSplitViewController: NSSplitViewController, NSMenuItemValidation
 
     private func activatePane(_ list: FileListViewController) {
         guard let index = panes.firstIndex(where: { $0 === list }) else { return }
-        let changed = activePaneIndex != index
+        // 已经是活动窗格：什么都不用做。以前每次点在当前窗格里都会重跑一遍
+        // 激活动画 + 侧栏同步 + 预览重建，点一下卡一下多半出在这。
+        guard activePaneIndex != index else { return }
         activePaneIndex = index
         browserHost.setActiveIndex(index)
-        if changed {
-            preview.show(selection: list.selectedFileItems,
-                         siblings: list.visibleItems,
-                         directory: list.currentURL)
-        }
+        preview.show(selection: list.selectedFileItems,
+                     siblings: list.visibleItems,
+                     directory: list.currentURL)
         sidebar.reflect(currentURL: list.currentURL)
         updateNavigation(for: list)
         view.window?.representedURL = list.currentURL
     }
 
-    private func navigate(to url: URL, push: Bool, on list: FileListViewController? = nil) {
+    private func navigate(to url: URL, push: Bool, on list: FileListViewController? = nil,
+                          direction: FGNavDirection? = nil) {
         let pane = list ?? activeList
         let target = url.standardizedFileURL
         let state = history(for: pane)
@@ -309,20 +368,14 @@ final class MainSplitViewController: NSSplitViewController, NSMenuItemValidation
             state.entries.append(target)
             state.index = state.entries.count - 1
         }
-        pane.show(directory: target)
+        pane.show(directory: target, direction: direction ?? (push ? .forward : .fade))
         RecentItemsStore.shared.record(target)
         updateNavigation(for: pane)
         if pane === activeList {
             sidebar.reflect(currentURL: target)
             view.window?.representedURL = target
-            // 进入新目录后右侧检查器要跟着换：没选中项时展示当前文件夹信息，
-            // 不能停在上一个目录的内容上。
-            DispatchQueue.main.async { [weak self, weak pane] in
-                guard let self, let pane, pane === self.activeList else { return }
-                self.preview.show(selection: pane.selectedFileItems,
-                                  siblings: pane.visibleItems,
-                                  directory: pane.currentURL)
-            }
+            // 新目录的预览不用在这里抢跑：目录在后台读完、结果贴上来的那一刻，
+            // reloadItems 会带着新目录和空选区通知一次 preview.show。
         }
     }
 
@@ -337,7 +390,7 @@ final class MainSplitViewController: NSSplitViewController, NSMenuItemValidation
         let state = history(for: list)
         guard state.index > 0 else { return }
         state.index -= 1
-        navigate(to: state.entries[state.index], push: false, on: list)
+        navigate(to: state.entries[state.index], push: false, on: list, direction: .backward)
     }
 
     private func goForward(on list: FileListViewController) {
@@ -345,7 +398,7 @@ final class MainSplitViewController: NSSplitViewController, NSMenuItemValidation
         let state = history(for: list)
         guard state.index < state.entries.count - 1 else { return }
         state.index += 1
-        navigate(to: state.entries[state.index], push: false, on: list)
+        navigate(to: state.entries[state.index], push: false, on: list, direction: .forward)
     }
 
     private func openPlayer(selected: FileItem, siblings: [FileItem]) {
@@ -361,9 +414,10 @@ final class MainSplitViewController: NSSplitViewController, NSMenuItemValidation
         let controller = PlayerWindowController(items: videos, startIndex: index)
         controller.onClose = { [weak self] in self?.playerWindow = nil }
         playerWindow = controller
+        controller.window?.alphaValue = 0
         controller.showWindow(nil)
         controller.window?.center()
-        controller.window?.makeKeyAndOrderFront(nil)
+        fgPresentWindow(controller.window)
         controller.window?.orderFrontRegardless()
         NSApp.activate(ignoringOtherApps: true)
 
@@ -562,9 +616,10 @@ final class MainSplitViewController: NSSplitViewController, NSMenuItemValidation
         remoteWindow?.close()
         let controller = RemoteBrowserWindowController(profile: profile, password: password)
         remoteWindow = controller
+        controller.window?.alphaValue = 0
         controller.showWindow(nil)
         controller.window?.center()
-        controller.window?.makeKeyAndOrderFront(nil)
+        fgPresentWindow(controller.window)
         controller.window?.orderFrontRegardless()
         NSApp.activate(ignoringOtherApps: true)
     }

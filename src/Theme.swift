@@ -257,10 +257,18 @@ enum FGTheme {
         NSFont.monospacedDigitSystemFont(ofSize: size, weight: weight)
     }
 
+    private static let symbolCache = NSCache<NSString, NSImage>()
+
+    /// SF Symbol 按「名字 + 字号 + 字重」缓存：行视图滚动复用时每帧都会取图标，
+    /// 每次都重新建 NSImage + SymbolConfiguration 是白白的开销。
     static func symbol(_ name: String, size: CGFloat, weight: NSFont.Weight = .medium) -> NSImage? {
+        let key = "\(name)|\(size)|\(weight.rawValue)" as NSString
+        if let cached = symbolCache.object(forKey: key) { return cached }
         guard let image = NSImage(systemSymbolName: name, accessibilityDescription: nil) else { return nil }
         let config = NSImage.SymbolConfiguration(pointSize: size, weight: weight)
-        return image.withSymbolConfiguration(config)
+        guard let configured = image.withSymbolConfiguration(config) else { return nil }
+        symbolCache.setObject(configured, forKey: key)
+        return configured
     }
 
     /// 把「铺满整块」的图标（App 图标、QuickLook 缩略图）收进统一画布再绘制。
@@ -333,8 +341,13 @@ extension NSColor {
 // MARK: - 背景与光晕
 
 final class FGGradientView: NSView {
+    private var storedColors: [NSColor]
     var colors: [NSColor] {
-        didSet { applyColors() }
+        get { storedColors }
+        set {
+            storedColors = newValue
+            applyColors()
+        }
     }
     var startPoint = CGPoint(x: 0.5, y: 1.0) {
         didSet { gradient.startPoint = startPoint }
@@ -346,7 +359,7 @@ final class FGGradientView: NSView {
     private let gradient = CAGradientLayer()
 
     init(colors: [NSColor]) {
-        self.colors = colors
+        self.storedColors = colors
         super.init(frame: .zero)
         wantsLayer = true
         layer = gradient
@@ -365,16 +378,32 @@ final class FGGradientView: NSView {
         CATransaction.commit()
     }
 
+    /// 渐变颜色平滑过渡（窗格激活 / 取消激活时头部染色换档用）。
+    /// 底层渐变层是独立 sublayer，开 CATransaction 就能走隐式动画，不用手动补 CABasicAnimation。
+    func setColors(_ newColors: [NSColor], animated: Bool, duration: Double = 0.28) {
+        guard animated, !fgReduceMotion, window != nil else {
+            colors = newColors
+            return
+        }
+        storedColors = newColors
+        CATransaction.begin()
+        CATransaction.setAnimationDuration(duration)
+        CATransaction.setAnimationTimingFunction(fgNativeTiming)
+        gradient.colors = newColors.map { $0.cgColor }
+        gradient.locations = gradientLocations(for: newColors.count)
+        CATransaction.commit()
+    }
+
+    private func gradientLocations(for count: Int) -> [NSNumber] {
+        count > 1 ? (0..<count).map { NSNumber(value: Double($0) / Double(count - 1)) } : [0, 1]
+    }
+
     private func applyColors() {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
-        gradient.colors = colors.map { $0.cgColor }
-        if colors.count > 1 {
-            gradient.locations = (0..<colors.count).map { NSNumber(value: Double($0) / Double(colors.count - 1)) }
-        } else {
-            gradient.locations = [0, 1]
-        }
+        gradient.colors = storedColors.map { $0.cgColor }
+        gradient.locations = gradientLocations(for: storedColors.count)
     }
 }
 
@@ -442,12 +471,19 @@ final class FGAuroraBackdropView: NSView {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
     /// 多窗格各用各的强调色时，只换那团冷光，不动底层渐变。
-    func setAccent(_ accent: NSColor) {
+    /// animated = true 时让光晕颜色平滑过渡（切换活动窗格时用）。
+    func setAccent(_ accent: NSColor, animated: Bool = false) {
+        let alpha = (FGTheme.isBlack ? 0.095 : (FGTheme.isFrosted ? 0.055 : (FGTheme.isLight ? 0.085 : 0.17))) * glowIntensity
         CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        configure(cool, color: accent,
-                  alpha: (FGTheme.isBlack ? 0.095 : (FGTheme.isFrosted ? 0.055 : (FGTheme.isLight ? 0.085 : 0.17))) * glowIntensity,
-                  center: CGPoint(x: 0.10, y: 1.02), edge: CGPoint(x: 0.85, y: 0.05))
+        if animated && !fgReduceMotion {
+            CATransaction.setAnimationDuration(0.32)
+            CATransaction.setAnimationTimingFunction(fgNativeTiming)
+            cool.colors = [accent.withAlphaComponent(alpha).cgColor, accent.withAlphaComponent(0).cgColor]
+        } else {
+            CATransaction.setDisableActions(true)
+            configure(cool, color: accent, alpha: alpha,
+                      center: CGPoint(x: 0.10, y: 1.02), edge: CGPoint(x: 0.85, y: 0.05))
+        }
         CATransaction.commit()
     }
 
@@ -778,8 +814,8 @@ final class FGRowView: NSTableRowView {
 
 func fgAnimate(_ duration: Double = 0.22, _ animations: @escaping () -> Void) {
     NSAnimationContext.runAnimationGroup { context in
-        context.duration = duration
-        context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        context.duration = fgReduceMotion ? 0 : duration
+        context.timingFunction = fgNativeTiming
         animations()
     }
 }
@@ -787,7 +823,7 @@ func fgAnimate(_ duration: Double = 0.22, _ animations: @escaping () -> Void) {
 /// 带一点回弹的缓动，专门给「展开 / 切换 / 浮出」这类动作。
 func fgAnimateSpring(_ duration: Double = 0.34, _ animations: @escaping () -> Void) {
     NSAnimationContext.runAnimationGroup { context in
-        context.duration = duration
+        context.duration = fgReduceMotion ? 0 : duration
         context.timingFunction = CAMediaTimingFunction(controlPoints: 0.20, 1.0, 0.32, 1.0)
         animations()
     }
@@ -796,7 +832,7 @@ func fgAnimateSpring(_ duration: Double = 0.34, _ animations: @escaping () -> Vo
 /// 背景色渐变而不是硬切。CALayer 在视图层里默认不加隐式动画，这里显式补一条。
 func fgTransitionBackground(_ layer: CALayer?, to color: NSColor, duration: Double = 0.18) {
     guard let layer else { return }
-    if duration <= 0 {
+    if duration <= 0 || fgReduceMotion {
         layer.removeAnimation(forKey: "fg.bg")
         layer.backgroundColor = color.cgColor
         return

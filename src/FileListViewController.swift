@@ -25,6 +25,14 @@ final class FileListViewController: NSViewController {
     private var query = ""
     private var searchRecursive = true
     private var searchWorkItem: DispatchWorkItem?
+    /// 列目录的世代号：异步结果回来时如果世代已经变了（又换了目录 / 又改了筛选），直接丢弃。
+    private var reloadGeneration = 0
+    /// 目录还在后台加载时先记下要选中的文件，结果到位后再补选。
+    private var pendingSelectURL: URL?
+    /// 首次加载完成后要执行的回调（QA 自检参数用，不依赖同步加载）。
+    private var loadCompletions: [() -> Void] = []
+    private var hasLoadedOnce = false
+    private var capacityText = ""
     private var cutURLs: [URL] = []
     private let fileUndo = UndoManager()
     private var suppressSelectionNotification = false
@@ -738,11 +746,12 @@ final class FileListViewController: NSViewController {
         emptyView.isHidden = true
     }
 
-    func show(directory url: URL) {
+    func show(directory url: URL, direction: FGNavDirection = .fade) {
+        let changed = url.standardizedFileURL != currentURL.standardizedFileURL
         currentURL = url.standardizedFileURL
         query = ""
         if searchField.stringValue != query { searchField.stringValue = query }
-        reloadItems(selecting: nil, notifySelection: true)
+        reloadItems(selecting: nil, notifySelection: true, direction: changed ? direction : nil)
         rebuildBreadcrumb()
         trashManageButton.isHidden = !isTrashDirectory
         syncActiveTabURL()
@@ -853,7 +862,8 @@ final class FileListViewController: NSViewController {
     private func syncActiveTabURL() {
         ensureTabs()
         tabs[activeTabIndex].url = currentURL
-        rebuildTabBar()
+        // 只有标题 / 激活态变化：复用现有标签视图原地更新，不再整排拆掉重建（那会闪一下）。
+        refreshTabBar()
         persistTabs()
     }
 
@@ -906,21 +916,39 @@ final class FileListViewController: NSViewController {
         }
     }
 
+    /// 标签数量和顺序没变时只原地刷新标题 / 激活态，避免每次进目录都重建整排标签造成闪动。
+    private func refreshTabBar() {
+        guard tabBar.superview != nil else { return }
+        let existing = tabStack.arrangedSubviews.compactMap { $0 as? FGFileTabView }
+        guard existing.count == tabs.count else {
+            rebuildTabBar()
+            return
+        }
+        for (index, tab) in tabs.enumerated() {
+            let item = existing[index]
+            item.tabIndex = index
+            item.onSelect = { [weak self] in self?.activateTab(index) }
+            item.onClose = { [weak self] in self?.closeTab(index) }
+            item.update(title: tabTitle(for: tab.url), accent: paneAccent, active: index == activeTabIndex)
+        }
+    }
+
     @objc func addTab() {
         ensureTabs()
         tabs[activeTabIndex].url = currentURL
         let home = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL
         tabs.insert(PaneTab(url: home), at: activeTabIndex + 1)
         activeTabIndex += 1
-        show(directory: home)
+        show(directory: home, direction: .fade)
     }
 
     private func activateTab(_ index: Int) {
         ensureTabs()
         guard tabs.indices.contains(index), index != activeTabIndex else { return }
+        let direction: FGNavDirection = index > activeTabIndex ? .forward : .backward
         tabs[activeTabIndex].url = currentURL
         activeTabIndex = index
-        show(directory: tabs[index].url)
+        show(directory: tabs[index].url, direction: direction)
     }
 
     @objc func closeActiveTab() { closeTab(activeTabIndex) }
@@ -933,7 +961,7 @@ final class FileListViewController: NSViewController {
             activeTabIndex -= 1
         } else if index == activeTabIndex {
             activeTabIndex = min(index, tabs.count - 1)
-            show(directory: tabs[activeTabIndex].url)
+            show(directory: tabs[activeTabIndex].url, direction: .fade)
             return
         }
         rebuildTabBar()
@@ -1079,28 +1107,42 @@ final class FileListViewController: NSViewController {
         selectedItems.map(\.url)
     }
 
+    private var activeBrowser: NSView {
+        switch viewMode {
+        case .list: return table
+        case .icons: return iconView
+        case .columns: return columnView
+        }
+    }
+
     private func applySelection(_ indexes: IndexSet, scroll: Bool = false) {
         suppressSelectionNotification = true
-        table.selectRowIndexes(indexes, byExtendingSelection: false)
-        iconView.selectRowIndexes(indexes, byExtendingSelection: false)
-        let urls = indexes.compactMap { visibleItems.indices.contains($0) ? visibleItems[$0].url : nil }
-        columnView.setSelectedURLs(urls)
-        if scroll {
-            if let first = indexes.first { table.scrollRowToVisible(first) }
-            if let first = indexes.first { iconView.scrollRowToVisible(first) }
-            if let first = indexes.first { columnView.selectRow(first) }
+        switch viewMode {
+        case .list:
+            table.selectRowIndexes(indexes, byExtendingSelection: false)
+        case .icons:
+            iconView.selectRowIndexes(indexes, byExtendingSelection: false)
+        case .columns:
+            let urls = indexes.compactMap { visibleItems.indices.contains($0) ? visibleItems[$0].url : nil }
+            columnView.setSelectedURLs(urls)
+        }
+        if scroll, let first = indexes.first {
+            switch viewMode {
+            case .list: table.scrollRowToVisible(first)
+            case .icons: iconView.scrollRowToVisible(first)
+            case .columns: columnView.selectRow(first)
+            }
         }
         suppressSelectionNotification = false
         updateStatus()
         updateEmptyState()
     }
 
-    private func applyTypeFilter() {
-        let index = filterPopup.indexOfSelectedItem
-        guard index > 0 else { return }
+    private static func filteredByType(_ items: [FileItem], index: Int) -> [FileItem] {
+        guard index > 0 else { return items }
         let calendar = Calendar.current
         let now = Date()
-        visibleItems = visibleItems.filter { item in
+        return items.filter { item in
             switch index {
             case 1: return item.isDirectory
             case 2: return item.isImage
@@ -1120,54 +1162,121 @@ final class FileListViewController: NSViewController {
         }
     }
 
+    /// 把「要选中的路径」换成列表下标。先做纯字符串比对（不碰磁盘）；
+    /// 只有一条都没对上时才按同名候选解析一次符号链接兜底，避免给整个列表逐项 stat。
+    private static func matchingIndexes(for urls: [URL], in items: [FileItem]) -> IndexSet {
+        guard !urls.isEmpty else { return IndexSet() }
+        let targets = Set(urls.map { $0.standardizedFileURL.path })
+        var indexes = IndexSet()
+        for (offset, item) in items.enumerated() where targets.contains(item.url.standardizedFileURL.path) {
+            indexes.insert(offset)
+        }
+        guard indexes.isEmpty else { return indexes }
+        var resolvedTargets = Set<String>()
+        for url in urls { resolvedTargets.insert(url.resolvingSymlinksInPath().standardizedFileURL.path) }
+        let names = Set(urls.map { $0.lastPathComponent })
+        for (offset, item) in items.enumerated() where names.contains(item.name) {
+            if resolvedTargets.contains(item.url.resolvingSymlinksInPath().standardizedFileURL.path) {
+                indexes.insert(offset)
+            }
+        }
+        return indexes
+    }
+
     @objc private func filterChanged() {
         reloadItems(selecting: nil, notifySelection: true)
     }
 
-    private func reloadItems(selecting URLs: [URL]?, notifySelection: Bool) {
-        if !query.isEmpty && searchRecursive {
-            loadError = nil
-            visibleItems = FileScanner.listRecursive(directory: currentURL, showHidden: showHidden,
-                                                      sort: sortKey, ascending: ascending, filter: query)
-        } else {
-            let result = FileScanner.listResult(directory: currentURL, showHidden: showHidden,
-                                                sort: sortKey, ascending: ascending, filter: query)
-            visibleItems = result.items
-            loadError = result.error
+    /// 目录加载全部放到后台队列：主线程只负责把结果贴上来。
+    /// 以前在大目录里「点一下卡半拍」就是主线程同步列目录 + 逐项 stat + 顺带重建隐藏的分栏视图。
+    private func reloadItems(selecting URLs: [URL]?, notifySelection: Bool, direction: FGNavDirection? = nil) {
+        reloadGeneration += 1
+        let generation = reloadGeneration
+        let directory = currentURL
+        let showHidden = self.showHidden
+        let sortKey = self.sortKey
+        let ascending = self.ascending
+        let query = self.query
+        let recursive = !query.isEmpty && searchRecursive
+        let typeFilterIndex = filterPopup.indexOfSelectedItem
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let items: [FileItem]
+            let error: Error?
+            if recursive {
+                items = FileScanner.listRecursive(directory: directory, showHidden: showHidden,
+                                                  sort: sortKey, ascending: ascending, filter: query)
+                error = nil
+            } else {
+                let result = FileScanner.listResult(directory: directory, showHidden: showHidden,
+                                                    sort: sortKey, ascending: ascending, filter: query)
+                items = result.items
+                error = result.error
+            }
+            let filtered = FileListViewController.filteredByType(items, index: typeFilterIndex)
+            let capacity = (try? directory.resourceValues(forKeys: [.volumeAvailableCapacityKey]))?.volumeAvailableCapacity
+
+            DispatchQueue.main.async {
+                guard let self, self.reloadGeneration == generation else { return }
+                self.visibleItems = filtered
+                self.loadError = error
+                self.capacityText = capacity.map {
+                    "可用 " + ByteCountFormatter.string(fromByteCount: Int64($0), countStyle: .file)
+                } ?? ""
+
+                self.suppressSelectionNotification = true
+                // 只刷新当前可见的浏览器；其他模式切过去时再按 visibleItems 重建。
+                switch self.viewMode {
+                case .list: self.table.reloadData(items: filtered)
+                case .icons: self.iconView.reloadData(items: filtered)
+                case .columns:
+                    self.columnView.show(directory: directory, showHidden: showHidden, sort: sortKey,
+                                         ascending: ascending, filter: query)
+                }
+
+                if let pending = self.pendingSelectURL {
+                    let indexes = FileListViewController.matchingIndexes(for: [pending], in: filtered)
+                    if !indexes.isEmpty {
+                        self.pendingSelectURL = nil
+                        self.applySelection(indexes, scroll: true)
+                    } else {
+                        self.applySelection(IndexSet())
+                    }
+                } else if let URLs {
+                    let indexes = FileListViewController.matchingIndexes(for: URLs, in: filtered)
+                    self.applySelection(indexes)
+                } else {
+                    self.applySelection(IndexSet())
+                }
+                self.suppressSelectionNotification = false
+                self.updateStatus()
+                self.updateEmptyState()
+                if notifySelection { self.notifyCurrentSelection() }
+
+                self.hasLoadedOnce = true
+                if !self.loadCompletions.isEmpty {
+                    let blocks = self.loadCompletions
+                    self.loadCompletions.removeAll()
+                    blocks.forEach { $0() }
+                }
+                if let direction {
+                    fgPlayContentEntrance(self.activeBrowser, direction: direction)
+                }
+            }
         }
-        applyTypeFilter()
-        table.reloadData(items: visibleItems)
-        iconView.reloadData(items: visibleItems)
-        columnView.show(directory: currentURL, showHidden: showHidden, sort: sortKey,
-                        ascending: ascending, filter: query)
-        suppressSelectionNotification = true
-        if let URLs {
-            let targets = Set(URLs.map { $0.resolvingSymlinksInPath().standardizedFileURL.path })
-            let indexes = IndexSet(visibleItems.enumerated().filter {
-                targets.contains($0.element.url.resolvingSymlinksInPath().standardizedFileURL.path)
-            }.map { $0.offset })
-            applySelection(indexes)
-            columnView.setSelectedURLs(URLs)
-        } else {
-            applySelection(IndexSet())
-            columnView.deselectAll()
-        }
-        suppressSelectionNotification = false
-        updateStatus()
-        updateEmptyState()
-        if notifySelection { notifyCurrentSelection() }
-        animateListIn()
     }
 
-    private func animateListIn() {
-        let browser: NSView
+    /// 首次目录加载完成后执行（已加载则立即执行）。
+    func whenLoaded(_ block: @escaping () -> Void) {
+        if hasLoadedOnce { block() } else { loadCompletions.append(block) }
+    }
+
+    /// 自检用：按当前视图模式把列表往下滚一点。
+    func qaScrollBy(_ delta: CGFloat) {
         switch viewMode {
-        case .list: browser = table
-        case .icons: browser = iconView
-        case .columns: browser = columnView
+        case .list: table.qaScroll(by: delta)
+        default: break
         }
-        browser.alphaValue = 0.72
-        fgAnimate(0.20) { browser.animator().alphaValue = 1 }
     }
 
     private func updateEmptyState() {
@@ -1209,22 +1318,30 @@ final class FileListViewController: NSViewController {
     private func applyPaneAccent() {
         table.accentColor = paneAccent
         iconView.accentColor = paneAccent
-        refreshActiveAppearance()
-        if tabBar.superview != nil { rebuildTabBar() }
+        refreshActiveAppearance(animated: false)
+        if tabBar.superview != nil { refreshTabBar() }
     }
 
     func setActivePane(_ active: Bool) {
+        guard active != isActivePane else { return }
         isActivePane = active
-        refreshActiveAppearance()
+        refreshActiveAppearance(animated: true)
     }
 
-    private func refreshActiveAppearance() {
+    private func refreshActiveAppearance(animated: Bool) {
         // 颜色只做「哪一格是当前格」的提示：细光条 + 头部极淡的向下渐变，
         // 不使用整块平涂，避免四个窗格并排时像四块色卡。
         activeBar.isHidden = false
         activeBar.colors = [paneAccent.withAlphaComponent(0.82), paneAccent]
-        fgAnimate(0.24) {
+        let applyAlpha: () -> Void = {
             self.activeBar.animator().alphaValue = self.isActivePane ? 1.0 : 0.68
+            self.table.animator().alphaValue = self.isActivePane ? 1.0 : 0.92
+            self.iconView.animator().alphaValue = self.isActivePane ? 1.0 : 0.92
+        }
+        if animated {
+            fgAnimate(0.26, applyAlpha)
+        } else {
+            applyAlpha()
         }
         pathBar.alphaValue = isActivePane ? 1.0 : 0.74
         let washAlpha: CGFloat
@@ -1233,18 +1350,15 @@ final class FileListViewController: NSViewController {
         } else {
             washAlpha = isActivePane ? 0.20 : 0.10
         }
-        headerWash.colors = [
+        headerWash.startPoint = CGPoint(x: 0.5, y: 0.0)
+        headerWash.endPoint = CGPoint(x: 0.5, y: 1.0)
+        headerWash.setColors([
             NSColor.clear,
             paneAccent.withAlphaComponent(washAlpha),
             NSColor.clear
-        ]
-        headerWash.startPoint = CGPoint(x: 0.5, y: 0.0)
-        headerWash.endPoint = CGPoint(x: 0.5, y: 1.0)
-        backdrop.setAccent(paneAccent)
-        fgAnimate(0.22) {
-            self.table.animator().alphaValue = self.isActivePane ? 1.0 : 0.92
-            self.iconView.animator().alphaValue = self.isActivePane ? 1.0 : 0.92
-        }
+        ], animated: animated)
+        // 光晕颜色跟着活动窗格平滑过渡，而不是硬闪一下。
+        backdrop.setAccent(paneAccent, animated: animated)
     }
 
     var selectedURLs: [URL] { selectionURLs() }
@@ -1259,10 +1373,13 @@ final class FileListViewController: NSViewController {
     }
 
     func selectURL(_ url: URL) {
-        let target = url.resolvingSymlinksInPath().standardizedFileURL.path
-        guard let index = visibleItems.firstIndex(where: {
-            $0.url.resolvingSymlinksInPath().standardizedFileURL.path == target
-        }) else { return }
+        let indexes = FileListViewController.matchingIndexes(for: [url], in: visibleItems)
+        guard let index = indexes.first else {
+            // 目录可能还在后台加载：记下来，结果回来后自动补选。
+            pendingSelectURL = url
+            return
+        }
+        pendingSelectURL = nil
         applySelection(IndexSet(integer: index), scroll: true)
         notifyCurrentSelection()
     }
@@ -1272,12 +1389,8 @@ final class FileListViewController: NSViewController {
         let selected = selectedIndexes.count
         let count = visibleItems.count
         countLabel.stringValue = selected > 0 ? "\(count) 个项目 · 已选 \(selected) 项" : "\(count) 个项目"
-        let values = try? currentURL.resourceValues(forKeys: [.volumeAvailableCapacityKey])
-        if let capacity = values?.volumeAvailableCapacity {
-            capacityLabel.stringValue = "可用 " + ByteCountFormatter.string(fromByteCount: Int64(capacity), countStyle: .file)
-        } else {
-            capacityLabel.stringValue = ""
-        }
+        // 容量在后台随目录加载一起算好，这里不再每次选一下就读一次卷属性（那是一次磁盘查询）。
+        if capacityLabel.stringValue != capacityText { capacityLabel.stringValue = capacityText }
     }
 
     private func notifyCurrentSelection() {
@@ -1580,8 +1693,9 @@ final class FileListViewController: NSViewController {
         let controller = ArchiveBrowserWindowController(url: item.url)
         controller.onClose = { [weak self] in self?.archiveWindow = nil }
         archiveWindow = controller
+        controller.window?.alphaValue = 0
         controller.showWindow(nil)
-        controller.window?.makeKeyAndOrderFront(nil)
+        fgPresentWindow(controller.window)
     }
 
     // MARK: - 废纸篓管理
@@ -1937,8 +2051,9 @@ final class FileListViewController: NSViewController {
         let controller = FileInfoWindowController(items: targetItems, directory: currentURL)
         controller.onClose = { [weak self] in self?.infoWindow = nil }
         infoWindow = controller
+        controller.window?.alphaValue = 0
         controller.showWindow(nil)
-        controller.window?.makeKeyAndOrderFront(nil)
+        fgPresentWindow(controller.window)
     }
 
     @objc func quickLookSelection() {
@@ -2278,7 +2393,16 @@ final class FileListViewController: NSViewController {
 
     func setViewMode(_ mode: ViewMode) {
         let preserved = selectedIndexes
+        let changed = mode != viewMode
         viewMode = mode
+        // 隐藏的浏览器平时不跟着刷新，切过去时按当前 visibleItems 补建一次。
+        switch mode {
+        case .list: table.reloadData(items: visibleItems)
+        case .icons: iconView.reloadData(items: visibleItems)
+        case .columns:
+            columnView.show(directory: currentURL, showHidden: showHidden, sort: sortKey,
+                            ascending: ascending, filter: query)
+        }
         viewSwitch.selectedSegment = mode.rawValue
         if mode == .columns { setMarqueeMode(false) }
         marqueeButton.isHidden = mode == .columns
@@ -2291,6 +2415,9 @@ final class FileListViewController: NSViewController {
         updateStatus()
         notifyCurrentSelection()
         focusList()
+        if changed {
+            fgPlayContentEntrance(activeBrowser, direction: .fade, duration: 0.2)
+        }
     }
 
     func qaRegexRename() {
@@ -2606,7 +2733,7 @@ final class FGFileTabView: NSView, NSDraggingSource {
     private let closeButton = NSButton()
     private var active = false
     private var accent = FGTheme.accent
-    private var tabIndex = 0
+    var tabIndex = 0
     private var mouseDownPoint: NSPoint?
     private var didDrag = false
     var onSelect: (() -> Void)?
@@ -2659,13 +2786,30 @@ final class FGFileTabView: NSView, NSDraggingSource {
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     func update(title: String, accent: NSColor, active: Bool) {
+        let wasActive = self.active
         self.active = active
         self.accent = accent
-        titleLabel.stringValue = title
-        titleLabel.font = FGTheme.font(11, active ? .semibold : .regular)
+        if titleLabel.stringValue != title { titleLabel.stringValue = title }
+        let font = FGTheme.font(11, active ? .semibold : .regular)
+        if titleLabel.font != font { titleLabel.font = font }
         titleLabel.textColor = active ? FGTheme.text : FGTheme.textDim
-        layer?.backgroundColor = (active ? accent.withAlphaComponent(0.18) : FGTheme.overlay(0.035)).cgColor
-        layer?.borderColor = (active ? accent.withAlphaComponent(0.42) : FGTheme.overlay(0.06)).cgColor
+        let bg = active ? accent.withAlphaComponent(0.18) : FGTheme.overlay(0.035)
+        let border = (active ? accent.withAlphaComponent(0.42) : FGTheme.overlay(0.06)).cgColor
+        // 激活态切换时底色 / 描边平滑过渡一下，不要硬切；同一状态刷新时直接给值，避免重复动画。
+        if wasActive != active || !(layer?.borderColor == border) {
+            fgTransitionBackground(layer, to: bg, duration: 0.20)
+            if let layer {
+                let anim = CABasicAnimation(keyPath: "borderColor")
+                anim.fromValue = layer.borderColor
+                anim.toValue = border
+                anim.duration = fgReduceMotion ? 0 : 0.20
+                anim.timingFunction = fgNativeTiming
+                layer.borderColor = border
+                if !fgReduceMotion { layer.add(anim, forKey: "borderColor") }
+            }
+        } else {
+            layer?.backgroundColor = bg.cgColor
+        }
         closeButton.contentTintColor = active ? FGTheme.textDim : FGTheme.textFaint
     }
 

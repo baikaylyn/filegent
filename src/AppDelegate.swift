@@ -121,6 +121,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let controller = MainWindowController(initialURL: url)
         extraWindows.append(controller)
+        controller.window?.alphaValue = 0
         controller.showWindow(nil)
 
         if let session = sourceSession {
@@ -138,7 +139,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             controller.window?.setFrame(cascade, display: true)
             controller.setHomeFrame(cascade)
         }
-        controller.window?.makeKeyAndOrderFront(nil)
+        fgPresentWindow(controller.window)
     }
 
     private static func cascadedFrame(from source: NSRect) -> NSRect {
@@ -168,8 +169,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc func showApplications(_ sender: Any?) {
         if applicationsWindow == nil { applicationsWindow = ApplicationsWindowController() }
+        if let window = applicationsWindow?.window, !window.isVisible { window.alphaValue = 0 }
         applicationsWindow?.showWindow(nil)
-        applicationsWindow?.window?.makeKeyAndOrderFront(nil)
+        fgPresentWindow(applicationsWindow?.window)
     }
 
     @objc func showSettings(_ sender: Any?) {
@@ -183,8 +185,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             settingsWindow = controller
         }
+        if let window = settingsWindow?.window, !window.isVisible { window.alphaValue = 0 }
         settingsWindow?.showWindow(nil)
-        settingsWindow?.window?.makeKeyAndOrderFront(nil)
+        fgPresentWindow(settingsWindow?.window)
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -204,16 +207,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let controller = MainWindowController(initialURL: initialURL, isPrimary: true)
         mainWindowController = controller
+        controller.window?.alphaValue = 0
         controller.showWindow(nil)
-        controller.window?.makeKeyAndOrderFront(nil)
+        fgPresentWindow(controller.window)
         NSApp.activate(ignoringOtherApps: true)
 
         if let archivePath = arguments.first(where: { $0.hasPrefix("--archive=") })?
             .replacingOccurrences(of: "--archive=", with: "") {
             let controller = ArchiveBrowserWindowController(url: URL(fileURLWithPath: archivePath))
             archiveWindow = controller
+            controller.window?.alphaValue = 0
             controller.showWindow(nil)
-            controller.window?.makeKeyAndOrderFront(nil)
+            fgPresentWindow(controller.window)
         }
 
         if arguments.contains("--settings") {
@@ -228,8 +233,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 let url = URL(fileURLWithPath: playPath)
                 let controller = PlayerWindowController(items: [FileItem(url: url)], startIndex: 0)
                 self?.playerWindow = controller
+                controller.window?.alphaValue = 0
                 controller.showWindow(nil)
-                controller.window?.makeKeyAndOrderFront(nil)
+                fgPresentWindow(controller.window)
             }
         }
         if arguments.contains("--apps") {
@@ -294,8 +300,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let controller = MainWindowController(initialURL: mainSession?.urls.first, isPrimary: true)
         mainWindowController = controller
+        controller.window?.alphaValue = 0
         controller.showWindow(nil)
-        controller.window?.makeKeyAndOrderFront(nil)
+        fgPresentWindow(controller.window)
         if let mainFrame { controller.setHomeFrame(mainFrame) }
         if let session = mainSession {
             controller.restorePaneSession(count: session.count, urls: session.urls, active: session.active)
@@ -304,13 +311,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         for session in extraSessions {
             let extra = MainWindowController(initialURL: session.1.first)
             extraWindows.append(extra)
+            extra.window?.alphaValue = 0
             extra.showWindow(nil)
             extra.restorePaneSession(count: session.0, urls: session.1, active: session.2)
             if session.3 != .zero {
                 extra.window?.setFrame(session.3, display: true)
                 extra.setHomeFrame(session.3)
             }
-            extra.window?.makeKeyAndOrderFront(nil)
+            fgPresentWindow(extra.window)
         }
 
         NSApp.activate(ignoringOtherApps: true)
