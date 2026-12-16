@@ -44,7 +44,7 @@ final class FolderSizeCenter {
     static func canAutoMeasure(_ url: URL) -> Bool {
         let home = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL
         if url.standardizedFileURL == home { return false }
-        if FileItem.isTCCProtectedHomePath(url) { return false }
+        if FileItem.isBackgroundScanBoundary(url) { return false }
         return true
     }
 
@@ -98,11 +98,20 @@ final class FolderSizeCenter {
 
         var total: Int64 = 0
         var visited = 0
+        var hitPrivacyBoundary = false
         let started = Date()
         for case let child as URL in enumerator {
             visited += 1
             if visited > 250_000 { return nil }
             if visited % 2_000 == 0, Date().timeIntervalSince(started) > 6 { return nil }
+            // 路径命中隐私边界时连 resourceValues 都不读，直接跳过整棵子树。
+            let resolvedChild = child.resolvingSymlinksInPath()
+            if FileItem.isBackgroundScanBoundary(child)
+                || FileItem.isBackgroundScanBoundary(resolvedChild) {
+                enumerator.skipDescendants()
+                hitPrivacyBoundary = true
+                continue
+            }
             guard let values = try? child.resourceValues(forKeys: keys) else { continue }
             if values.isDirectory == true { continue }
             var bytes = Int64(values.totalFileAllocatedSize
@@ -119,6 +128,9 @@ final class FolderSizeCenter {
             }
             total += bytes
         }
+        // 跳过过隐私子目录时，统计结果必然不完整，宁可显示「—」，也不给出偏小的数字；
+        // 同时不能用 du 兜底——du 会重新钻入这些目录并触发授权弹窗。
+        if hitPrivacyBoundary { return nil }
         // 某些目录（/Applications、Public、部分 framework 包）资源 API 会全部读成 0，
         // 但 `du` 能看到真实占用；只在 0 时兜底，避免所有目录都跑一遍 du。
         if total == 0 {

@@ -40,6 +40,34 @@ struct FileItem: Hashable {
             && protectedHomeNames.contains(url.lastPathComponent)
     }
 
+    /// `~/Library` 及其子目录（尤其是 `Containers` / `Group Containers`）。
+    /// macOS 14+ 访问其他 App 的沙箱容器时会弹「想访问其他 App 的数据」，
+    /// 滚动列表触发的后台体积统计不能主动钻进去。用户显式进入该目录时不受此限制。
+    static func isAppDataLibraryPath(_ url: URL) -> Bool {
+        let home = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL
+        let libraryPath = home.appendingPathComponent("Library").standardizedFileURL.path
+        let path = url.standardizedFileURL.path
+        return path == libraryPath || path.hasPrefix(libraryPath + "/")
+    }
+
+    /// 其他 App 的沙箱容器（macOS 14+ 访问即弹「想访问其他 App 的数据」）。
+    static func isOtherAppContainerPath(_ url: URL) -> Bool {
+        let libraryPath = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library").standardizedFileURL.path
+        let path = url.standardizedFileURL.path
+        for name in ["Containers", "Group Containers"] {
+            let root = libraryPath + "/" + name
+            if path == root || path.hasPrefix(root + "/") { return true }
+        }
+        return false
+    }
+
+    /// 后台体积统计的隐私边界：TCC 标准目录与整个 `~/Library` 都不主动递归，
+    /// 命中的目录只显示「—」，也不拿 `du` 兜底。
+    static func isBackgroundScanBoundary(_ url: URL) -> Bool {
+        isTCCProtectedHomePath(url) || isAppDataLibraryPath(url)
+    }
+
     var isVideo: Bool {
         if type?.conforms(to: .movie) == true { return true }
         return FileItem.videoExtensions.contains(url.pathExtension.lowercased())
@@ -218,6 +246,14 @@ enum FileScanner {
 
         var items: [FileItem] = []
         for case let url as URL in enumerator {
+            // 全局递归搜索不主动钻入其他 App 沙箱或桌面/文稿等 TCC 目录，
+            // 否则用户只是在搜索框打字也会触发系统授权弹窗。
+            let isDirectory = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+            if isDirectory,
+               FileItem.isOtherAppContainerPath(url)
+                || FileItem.isTCCProtectedHomePath(url) {
+                enumerator.skipDescendants()
+            }
             let item = FileItem(url: url)
             if item.name.localizedCaseInsensitiveContains(filter) {
                 items.append(item)
